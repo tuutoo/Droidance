@@ -8,6 +8,13 @@ Record a notable change in `Unreleased` within the same pull request that implem
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-24
+
+### Fixed
+
+- Allow chat-created scheduled tasks to specify a single start time.
+- Show model-service failures separately in chat, with retry when safe, and keep error notices out of model history.
+
 ## [0.3.1] - 2026-11-18
 
 - Retry the device driver connection once from the foreground app when its initial handshake times out.
@@ -188,7 +195,8 @@ Known issue: Text replacement can intermittently retain previous text when editi
 
 First public release.
 
-[Unreleased]: https://github.com/YbbLab/Droidance/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/YbbLab/Droidance/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/YbbLab/Droidance/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/YbbLab/Droidance/compare/v0.3.0...v0.3.1
 [0.1.10]: https://github.com/YbbLab/Droidance/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/YbbLab/Droidance/compare/v0.1.8...v0.1.9
