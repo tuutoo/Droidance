@@ -6,10 +6,13 @@ package com.droidance.core.model.llm
 import com.droidance.core.model.llm.models.ProviderConfig
 import com.droidance.core.model.llm.models.ImageDetailOption
 import com.droidance.core.model.llm.models.ImageDetailCapabilityStatus
+import com.droidance.core.model.llm.models.NativeProtocolCapability
 import com.droidance.core.model.llm.models.ReasoningCapability
 
 interface TransportConfiguration {
     fun reasoningCapability(config: ProviderConfig, model: String): ReasoningCapability
+    /** Data-driven native protocol and computer-use capabilities for the active model. */
+    fun nativeProtocolCapability(config: ProviderConfig, model: String): NativeProtocolCapability = NativeProtocolCapability()
     /** Extra top-level Responses request fields declared for this gateway. */
     fun responsesRequestFields(config: ProviderConfig): kotlinx.serialization.json.JsonObject = ProviderRequestFields.EMPTY
     fun recordReasoningRejected(config: ProviderConfig, model: String)

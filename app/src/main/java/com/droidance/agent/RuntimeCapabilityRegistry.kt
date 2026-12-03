@@ -20,6 +20,7 @@ import com.droidance.core.device.agent.device.VirtualSpaceSidecarBridge
 import com.droidance.core.device.agent.device.DeviceConnectionMethod
 import com.droidance.core.device.agent.device.RootConnectionManager
 import com.droidance.core.device.air.AirModePairingManager
+import com.droidance.core.device.air.NetworkAdb
 import com.droidance.config.RuleConfigManager
 import com.droidance.debug.DebugLogManager
 import com.droidance.core.model.llm.LLMRouter
@@ -43,6 +44,7 @@ class RuntimeCapabilityRegistry @Inject constructor(
     @ApplicationContext private val context: Context,
     private val modelClient: com.droidance.core.model.llm.ModelClient,
     private val airModePairingManager: AirModePairingManager,
+    private val networkAdb: NetworkAdb,
     private val rootConnection: RootConnectionManager,
     private val shizuku: com.droidance.core.device.agent.device.ShizukuConnectionManager,
     private val channelNotifications: com.droidance.core.device.air.AirModeNotificationController,
@@ -171,13 +173,21 @@ class RuntimeCapabilityRegistry @Inject constructor(
         return replaced
     }
 
-    private fun recoverResidentChannel() {
+    private suspend fun recoverResidentChannel() {
+        if (rootConnection.effectiveMethod != rootConnection.currentMethod) return
         if (rootConnection.currentMethod == DeviceConnectionMethod.SHIZUKU) {
             if (shizuku.refresh().ready) ensureResidentChannel()
             return
         }
         if (rootConnection.currentMethod == DeviceConnectionMethod.ROOT) {
             if (rootConnection.rootReady) ensureResidentChannel()
+            return
+        }
+        if (rootConnection.currentMethod == DeviceConnectionMethod.NETWORK) {
+            if (!com.droidance.core.device.agent.device.RuntimeProcessRole.isOwner) {
+                networkAdb.reconnectIfSelected()
+                if (networkAdb.isReady) ensureResidentChannel()
+            }
             return
         }
         if (!airModePairingManager.shouldMaintainResidentChannel) return
@@ -189,11 +199,15 @@ class RuntimeCapabilityRegistry @Inject constructor(
     /** 全能力常驻 sidecar：ensureResidentChannel 幂等，重复触发安全。 */
     private fun ensureResidentChannel() {
         appScope.launch(Dispatchers.IO) {
-            if (rootConnection.currentMethod == DeviceConnectionMethod.ROOT) {
-                if (!rootConnection.rootReady) return@launch
-            } else if (rootConnection.currentMethod == DeviceConnectionMethod.SHIZUKU) {
-                if (!shizuku.refresh().ready) return@launch
-            } else if (!airModePairingManager.shouldMaintainResidentChannel || !airModePairingManager.isShellReady) return@launch
+            if (rootConnection.effectiveMethod != rootConnection.currentMethod) return@launch
+            val canStart = when (rootConnection.currentMethod) {
+                DeviceConnectionMethod.ROOT -> rootConnection.rootReady
+                DeviceConnectionMethod.SHIZUKU -> shizuku.refresh().ready
+                DeviceConnectionMethod.NETWORK -> networkAdb.isReady
+                DeviceConnectionMethod.WIRELESS ->
+                    airModePairingManager.shouldMaintainResidentChannel && airModePairingManager.isShellReady
+            }
+            if (!canStart) return@launch
             if (requestedMode()?.let { it != RuntimeMode.STANDARD } == true) return@launch
             val mode = RuntimeMode.STANDARD
             val metrics = android.content.res.Resources.getSystem().displayMetrics
@@ -222,12 +236,17 @@ class RuntimeCapabilityRegistry @Inject constructor(
             virtualSpaceHealthReason.isBlank() &&
             virtualBridgeAvailable
 
+        val adbAvailable = when (rootConnection.currentMethod) {
+            DeviceConnectionMethod.WIRELESS -> airModePairingManager.isConnected
+            DeviceConnectionMethod.NETWORK -> networkAdb.isReady
+            DeviceConnectionMethod.SHIZUKU, DeviceConnectionMethod.ROOT -> false
+        }
         val refreshed = Snapshot(
-            screenCaptureAvailable = virtualBridgeAvailable || (rootConnection.currentMethod == DeviceConnectionMethod.WIRELESS && airModePairingManager.isConnected),
+            screenCaptureAvailable = virtualBridgeAvailable || adbAvailable,
             inputInjectionReady = virtualBridgeAvailable,
             humanizedTouchAvailable = false,
             visionProviderAvailable = modelClient.canSendVisionMessages(),
-            adbBridgeAvailable = rootConnection.currentMethod == DeviceConnectionMethod.WIRELESS && airModePairingManager.isConnected,
+            adbBridgeAvailable = adbAvailable,
             virtualSpaceBridgeAvailable = virtualBridgeAvailable,
             virtualSpaceHealthReady = virtualHealthReady,
             virtualSpaceHealthReason = virtualSpaceHealthReason,
@@ -327,6 +346,7 @@ class RuntimeCapabilityRegistry @Inject constructor(
                 DeviceConnectionMethod.ROOT -> rootConnection.rootReady
                 DeviceConnectionMethod.SHIZUKU -> shizuku.state.value.ready
                 DeviceConnectionMethod.WIRELESS -> airModePairingManager.isPreviouslyPaired
+                DeviceConnectionMethod.NETWORK -> networkAdb.savedPort != null
             }) ||
                 snapshot.adbBridgeAvailable || snapshot.virtualSpaceBridgeAvailable
             else -> false

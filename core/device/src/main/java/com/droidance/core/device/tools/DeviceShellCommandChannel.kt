@@ -70,6 +70,7 @@ class DeviceShellCommandChannel internal constructor(
             when (modeProvider.currentMode()) {
                 RuntimeMode.STANDARD -> when (connection.effectiveMethod) {
                     com.droidance.core.device.agent.device.DeviceConnectionMethod.WIRELESS -> Backend.AIR_SHELL
+                    com.droidance.core.device.agent.device.DeviceConnectionMethod.NETWORK -> Backend.NETWORK_ADB_SHELL
                     com.droidance.core.device.agent.device.DeviceConnectionMethod.ROOT -> Backend.ROOT_SHELL
                     com.droidance.core.device.agent.device.DeviceConnectionMethod.SHIZUKU -> Backend.SHIZUKU_SHELL
                 }
@@ -78,7 +79,7 @@ class DeviceShellCommandChannel internal constructor(
         }
     )
 
-    enum class Backend { BINDER, AIR_SHELL, ROOT_SHELL, SHIZUKU_SHELL, NONE }
+    enum class Backend { BINDER, AIR_SHELL, NETWORK_ADB_SHELL, ROOT_SHELL, SHIZUKU_SHELL, NONE }
 
     data class Outcome(
         val backend: Backend,

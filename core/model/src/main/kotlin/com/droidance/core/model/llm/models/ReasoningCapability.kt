@@ -9,7 +9,12 @@ import java.net.URI
 import java.security.MessageDigest
 
 @Serializable
-enum class ReasoningParameter { REASONING_EFFORT, REASONING_OBJECT }
+enum class ReasoningParameter {
+    REASONING_EFFORT,
+    REASONING_OBJECT,
+    ENABLE_THINKING,
+    THINKING_TYPE
+}
 
 @Serializable
 data class ReasoningCapability(
@@ -43,11 +48,15 @@ class ReasoningCatalog(raw: String) {
     }.getOrDefault(ReasoningParameter.REASONING_EFFORT)
 
     fun capability(baseUrl: String, model: String): ReasoningCapability {
-        val parameter = parameter(baseUrl)
+        val gatewayParam = parameter(baseUrl)
         val profiles = (root?.get("models") as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
         val profile = profiles.firstOrNull { (it["ids"] as? JsonArray)?.any { value -> value.string() == model } == true }
             ?: profiles.firstOrNull { (it["prefixes"] as? JsonArray)?.any { value ->
                 value.string()?.takeIf(String::isNotBlank)?.let(model::startsWith) == true } == true }
+        val profileParam = profile?.get("parameter")?.string()?.let { rawParam ->
+            runCatching { ReasoningParameter.valueOf(rawParam) }.getOrNull()
+        }
+        val parameter = if (gatewayParam == ReasoningParameter.REASONING_OBJECT) gatewayParam else (profileParam ?: gatewayParam)
         val efforts = profile?.get("efforts") ?: gateway(baseUrl)?.get("efforts")
         return ReasoningCapability(efforts.efforts().orEmpty(), parameter)
     }

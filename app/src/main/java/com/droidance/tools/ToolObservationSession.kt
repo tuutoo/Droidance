@@ -662,6 +662,9 @@ internal class ToolObservationSession(
     suspend fun captureGestureObservation(): LocalActionEvidence.ObservationLite =
         captureBoundedObservation("gesture_capture_policy")
 
+    suspend fun captureTextInputObservation(): LocalActionEvidence.ObservationLite =
+        captureBoundedObservation("text_input_capture_policy")
+
     /**
      * Waits with light samples until rendering is quiet, without capturing evidence. Used before
      * typing into an editor that a tap just opened, so page initialization cannot race the input.

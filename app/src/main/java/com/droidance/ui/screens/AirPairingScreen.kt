@@ -11,6 +11,7 @@ import com.droidance.ui.theme.LocalAppIsDark
 import com.droidance.ui.theme.Neutral300
 import android.Manifest
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -31,6 +32,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -50,11 +54,12 @@ import com.droidance.ui.viewmodel.SettingsViewModel
 
 /**
  * 无线调试配对向导：初始化和设置→执行共用同一页。
- * 一页只做一件事——把「开发者选项 → 无线调试 → 通知栏填码」三步讲清楚，并把状态和唯一主操作摆在固定位置。
+ * 通知栏配对和无线调试连接管理。分屏、小窗和磁贴从这里进入。
  */
 @Composable
 fun AirPairingScreen(
     onBack: () -> Unit,
+    onOpenPairingOptions: () -> Unit,
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -150,7 +155,21 @@ fun AirPairingScreen(
             }
             item { AirPairingStatusCard(state = state, viewModel = viewModel,
                 onOpenConnectionPort = { showConnectionPortDialog = true }) }
-            item {
+            if (!connected && notificationRequired && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                item {
+                    SettingsCardGroup(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        SettingsNavItem(
+                            title = stringResource(R.string.air_pairing_other_methods),
+                            subtitle = stringResource(R.string.air_pairing_other_methods_summary),
+                            onClick = {
+                                viewModel.useOtherAirPairingMethod()
+                                onOpenPairingOptions()
+                            }
+                        )
+                    }
+                }
+            }
+            if (state.airPreviouslyPaired) item {
                 SettingsCardGroup(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 12.dp)
                 ) {
@@ -213,8 +232,8 @@ fun AirPairingScreen(
                     }
                 }
             }
-            if (!connected) item { SettingsSectionHeader(stringResource(R.string.air_pairing_steps)) }
-            if (!connected) item {
+            if (!connected && notificationRequired) item { SettingsSectionHeader(stringResource(R.string.air_pairing_steps)) }
+            if (!connected && notificationRequired) item {
                 AirPairingStepsCard()
                 Text(stringResource(R.string.air_pairing_before_leave),
                     modifier = Modifier.padding(horizontal = 32.dp, vertical = 12.dp),
@@ -329,6 +348,15 @@ private fun AirPairingStatusCard(
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(horizontal = 32.dp).padding(top = 8.dp)
             )
+            val clipboard = LocalClipboardManager.current
+            val context = LocalContext.current
+            TextButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString(viewModel.airPairingDiagnostic()))
+                    Toast.makeText(context, R.string.air_pairing_diagnostic_copied, Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.padding(horizontal = 20.dp)
+            ) { Text(stringResource(R.string.air_pairing_copy_diagnostic)) }
         }
         if (!connected && state.airPreviouslyPaired && !state.airPairingRequired &&
             failure in setOf(AirPairingFailure.ADB_ENDPOINT_NOT_FOUND, AirPairingFailure.ADB_CONNECTION_FAILED)) {

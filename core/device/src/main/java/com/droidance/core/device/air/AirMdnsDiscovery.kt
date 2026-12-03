@@ -1,37 +1,54 @@
-// SPDX-FileCopyrightText: 2026 YBBLab
+// SPDX-FileCopyrightText: 2026 ybblab
 // SPDX-License-Identifier: Apache-2.0
 
 package com.droidance.core.device.air
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.os.Build
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.Inet4Address
 import java.net.DatagramPacket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
-import java.net.NetworkInterface
-import java.net.ServerSocket
-import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.Locale
+import javax.inject.Inject
+import javax.inject.Singleton
 
-class AirMdnsDiscovery(
+internal class AirMdnsDiscovery(
     private val context: Context,
     private val appScope: CoroutineScope,
     private val serviceType: String,
-    private val onResolved: (host: String, port: Int) -> Unit,
-    private val onDiagnostic: (String) -> Unit = {}
+    private val onResolved: (List<InetSocketAddress>) -> Unit,
+    private val onDiagnostic: (String) -> Unit = {},
+    private val loopbackOnly: Boolean = false,
+    private val resolver: AirNsdResolver = AirNsdResolver(),
+    private val onLocalServiceLost: (() -> Unit)? = null,
+    private val onLocalPortFound: (() -> Unit)? = null
 ) {
     private val nsdManager: NsdManager
         get() = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
+    private val visibleServices = mutableSetOf<String>()
+    private val localServices = mutableSetOf<String>()
     private val discoveryListener = object : NsdManager.DiscoveryListener {
         override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
             nsdDiscoveryRequested = false
@@ -49,10 +66,21 @@ class AirMdnsDiscovery(
             nsdDiscoveryRequested = false
             onDiagnostic("nsd_stopped service=$serviceType")
         }
-        override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+        override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+            val lostLocalService = synchronized(this@AirMdnsDiscovery) {
+                if (!running || onLocalServiceLost == null) return
+                val name = serviceInfo.serviceName
+                visibleServices.remove(name)
+                resolveQueue.removeAll { it.serviceName == name }
+                localServices.remove(name)
+            }
+            if (lostLocalService) onLocalServiceLost?.invoke()
+        }
         override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-            onDiagnostic("service_found service=$serviceType name=${serviceInfo.serviceName}")
             synchronized(this@AirMdnsDiscovery) {
+                if (!running || discovered) return
+                if (onLocalServiceLost != null) visibleServices.add(serviceInfo.serviceName)
+                onDiagnostic("service_found service=$serviceType")
                 resolveQueue.addLast(serviceInfo)
                 processQueue()
             }
@@ -65,10 +93,15 @@ class AirMdnsDiscovery(
     @Volatile private var discovered = false
     @Volatile private var isResolving = false
     @Volatile private var rawMdnsJob: Job? = null
-    @Volatile private var endpointProbeJob: Job? = null
-    @Volatile private var endpointProbePort: Int = 0
+    private var rawMdnsSocket: MulticastSocket? = null
+    private val endpointProbes = mutableMapOf<Int, EndpointProbe>()
+
+    private class EndpointProbe(val addresses: MutableSet<InetAddress>) {
+        var job: Job? = null
+    }
     @Volatile private var multicastLock: WifiManager.MulticastLock? = null
 
+    @Synchronized
     fun start() {
         if (running) return
         running = true
@@ -79,25 +112,25 @@ class AirMdnsDiscovery(
         }.onFailure { error ->
             nsdDiscoveryRequested = false
             onDiagnostic(
-                "nsd_start_exception service=$serviceType ${error::class.java.simpleName}: " +
-                    error.message.orEmpty().take(120)
+                "nsd_start_exception service=$serviceType ${error::class.java.simpleName}"
             )
         }
-        startRawMdnsListener()
+        // Early connect discovery watches NSD for disappearance. The regular search also uses raw mDNS.
+        if (onLocalServiceLost == null) startRawMdnsListener()
     }
 
+    @Synchronized
     fun stop() {
         running = false
-        synchronized(this) {
-            resolveQueue.clear()
-            isResolving = false
-        }
+        resolveQueue.clear()
+        visibleServices.clear()
+        localServices.clear()
+        isResolving = false
         if (nsdDiscoveryRequested || registered) {
             runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
                 .onFailure { error ->
                     onDiagnostic(
-                        "nsd_stop_exception service=$serviceType ${error::class.java.simpleName}: " +
-                            error.message.orEmpty().take(120)
+                        "nsd_stop_exception service=$serviceType ${error::class.java.simpleName}"
                     )
                 }
         }
@@ -105,9 +138,10 @@ class AirMdnsDiscovery(
         nsdDiscoveryRequested = false
         rawMdnsJob?.cancel()
         rawMdnsJob = null
-        endpointProbeJob?.cancel()
-        endpointProbeJob = null
-        endpointProbePort = 0
+        rawMdnsSocket?.close()
+        rawMdnsSocket = null
+        endpointProbes.values.forEach { it.job?.cancel() }
+        endpointProbes.clear()
         runCatching { multicastLock?.release() }
         multicastLock = null
     }
@@ -116,108 +150,112 @@ class AirMdnsDiscovery(
         if (isResolving || !running || discovered) return
         val serviceInfo = resolveQueue.removeFirstOrNull() ?: return
         isResolving = true
-        runCatching {
-            nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                    onDiagnostic("nsd_resolve_failed service=$serviceType code=$errorCode")
-                    synchronized(this@AirMdnsDiscovery) {
-                        isResolving = false
-                        processQueue()
-                    }
+        appScope.launch {
+            try {
+                val resolved = resolver.resolve(nsdManager, serviceInfo,
+                    isCurrent = { running && !discovered },
+                    onDiagnostic = { onDiagnostic("$it service=$serviceType") }
+                ) ?: return@launch
+                val hosts = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    resolved.hostAddresses
+                } else {
+                    @Suppress("DEPRECATION")
+                    listOfNotNull(resolved.host)
                 }
-
-                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                    val host = serviceInfo.host?.hostAddress ?: LOCAL_ADB_HOST
-                    if (isLocalMdnsHost(host)) {
-                        probeLocalEndpointWhenReady(serviceInfo.port)
-                    } else {
-                        onDiagnostic(
-                            "resolved_non_local service=$serviceType host=$host port=${serviceInfo.port}"
-                        )
-                    }
-                    synchronized(this@AirMdnsDiscovery) {
-                        isResolving = false
-                        processQueue()
-                    }
+                probeLocalEndpointsWhenReady(resolved.port, hosts, serviceInfo.serviceName)
+            } finally {
+                synchronized(this@AirMdnsDiscovery) {
+                    isResolving = false
+                    processQueue()
                 }
-            })
-        }.onFailure { error ->
-            onDiagnostic(
-                "nsd_resolve_exception service=$serviceType ${error::class.java.simpleName}: " +
-                    error.message.orEmpty().take(120)
-            )
-            synchronized(this@AirMdnsDiscovery) {
-                isResolving = false
-                processQueue()
             }
         }
     }
 
-    private fun notifyResolved(host: String, port: Int) {
-        val accepted = synchronized(this) {
-            if (!running || discovered || port <= 0) {
-                false
-            } else {
+    private fun notifyResolved(endpoints: List<InetSocketAddress>) {
+        synchronized(this) {
+            if (!running || discovered) return
+            if (onLocalServiceLost == null) {
                 discovered = true
-                true
+                stop()
             }
         }
-        if (!accepted) return
-        onDiagnostic("resolved service=$serviceType host=$host port=$port")
-        onResolved(host, port)
+        val addresses = endpoints.joinToString(",") { it.address.localAdbAddressKind() }
+        onDiagnostic("resolved service=$serviceType addresses=$addresses port=${endpoints.first().port}")
+        onResolved(endpoints)
     }
 
-    private fun probeLocalEndpointWhenReady(port: Int) {
-        if (port <= 0 || !running || discovered) return
-        if (endpointProbePort == port && endpointProbeJob?.isActive == true) return
-        endpointProbeJob?.cancel()
-        endpointProbePort = port
-        endpointProbeJob = appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            repeat(ENDPOINT_READY_ATTEMPTS) { attempt ->
-                if (!running || discovered) return@launch
-                if (isLocalPortOccupied(port)) {
-                    notifyResolved(LOCAL_ADB_HOST, port)
-                    return@launch
-                }
-                if (attempt == 0) {
-                    onDiagnostic("endpoint_not_ready service=$serviceType port=$port")
-                }
-                delay(ENDPOINT_READY_RETRY_MS)
+    private fun probeLocalEndpointsWhenReady(port: Int, hosts: List<InetAddress>, serviceName: String? = null) {
+        if (port !in 1..65535 || !running || discovered) return
+        val addresses = localAdbCandidates(hosts, localWifiAddresses(context), loopbackOnly)
+        if (addresses.isEmpty()) {
+            onDiagnostic("resolved_no_local_address service=$serviceType")
+            return
+        }
+        synchronized(this) {
+            if (!running || discovered) return
+            if (onLocalServiceLost != null) {
+                if (serviceName == null || serviceName !in visibleServices) return
+                localServices.add(serviceName)
             }
-            onDiagnostic("endpoint_probe_exhausted service=$serviceType port=$port")
+            onLocalPortFound?.invoke()
+            endpointProbes[port]?.let {
+                it.addresses.addAll(addresses)
+                return
+            }
+            if (endpointProbes.size >= MAX_PENDING_PORTS) return
+            val probe = EndpointProbe(addresses.toMutableSet())
+            endpointProbes[port] = probe
+            probe.job = appScope.launch(Dispatchers.IO) {
+                try {
+                    repeat(ENDPOINT_READY_ATTEMPTS) { attempt ->
+                        val candidates = synchronized(this@AirMdnsDiscovery) {
+                            if (!running || discovered) return@launch
+                            probe.addresses.map { InetSocketAddress(it, port) }
+                        }
+                        // Binding detects a local listener without opening a connection to the pairing server.
+                        val ready = candidates.filter(::isLocalPortOccupied)
+                        if (ready.isNotEmpty()) {
+                            notifyResolved(ready)
+                            return@launch
+                        }
+                        if (attempt == 0) onDiagnostic("endpoint_not_ready service=$serviceType port=$port")
+                        delay(ENDPOINT_READY_RETRY_MS)
+                    }
+                    onDiagnostic("endpoint_probe_exhausted service=$serviceType port=$port")
+                } finally {
+                    synchronized(this@AirMdnsDiscovery) { endpointProbes.remove(port, probe) }
+                }
+            }
         }
     }
 
     private fun startRawMdnsListener() {
         acquireMulticastLock()
         rawMdnsJob?.cancel()
-        rawMdnsJob = appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        rawMdnsJob = appScope.launch(Dispatchers.IO) {
             var socket: MulticastSocket? = null
             try {
                 val group = InetAddress.getByName(MDNS_ADDR)
-                socket = MulticastSocket(MDNS_PORT).apply {
-                    reuseAddress = true
-                    joinGroup(group)
-                    soTimeout = RAW_MDNS_TIMEOUT_MS
+                socket = MulticastSocket(MDNS_PORT)
+                synchronized(this@AirMdnsDiscovery) {
+                    if (!running) return@launch
+                    rawMdnsSocket = socket
                 }
+                socket.joinGroup(group)
                 val buffer = ByteArray(RAW_MDNS_PACKET_SIZE)
+                val packet = DatagramPacket(buffer, buffer.size)
                 while (running && !discovered) {
-                    try {
-                        val packet = DatagramPacket(buffer, buffer.size)
-                        socket.receive(packet)
-                        val port = parseMdnsResponse(packet.data, packet.length)
-                        if (port > 0) {
-                            probeLocalEndpointWhenReady(port)
-                        }
-                    } catch (_: SocketTimeoutException) {
-                    }
+                    packet.length = buffer.size
+                    socket.receive(packet)
+                    val port = parseMdnsResponse(packet.data, packet.length)
+                    if (port > 0) probeLocalEndpointsWhenReady(port, listOf(packet.address))
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Throwable) {
-                onDiagnostic(
-                    "raw_listener_failed service=$serviceType ${error::class.java.simpleName}: " +
-                        error.message.orEmpty().take(120)
+                if (running) onDiagnostic(
+                    "raw_listener_failed service=$serviceType ${error::class.java.simpleName}"
                 )
             } finally {
                 runCatching { socket?.close() }
@@ -233,37 +271,24 @@ class AirMdnsDiscovery(
             runCatching { acquire() }
                 .onFailure { error ->
                     onDiagnostic(
-                        "multicast_lock_failed service=$serviceType ${error::class.java.simpleName}: " +
-                            error.message.orEmpty().take(120)
+                        "multicast_lock_failed service=$serviceType ${error::class.java.simpleName}"
                     )
                 }
         }
     }
 
-    private fun isLocalMdnsHost(host: String): Boolean {
-        if (host == LOCAL_ADB_HOST) return true
-        val interfaces = runCatching { NetworkInterface.getNetworkInterfaces().toList() }.getOrNull()
-            ?: return false
-        return interfaces
-            .filter { networkInterface ->
-                LOCAL_WIFI_INTERFACE_MARKERS.any { marker ->
-                    networkInterface.name.contains(marker, ignoreCase = true)
-                }
-            }
-            .flatMap { networkInterface ->
-                runCatching { networkInterface.inetAddresses.toList() }.getOrDefault(emptyList())
-            }
-            .any { address -> address.hostAddress == host }
-    }
-
-    private fun isLocalPortOccupied(port: Int): Boolean {
+    private fun isLocalPortOccupied(endpoint: InetSocketAddress): Boolean {
+        val family = if (endpoint.address is Inet4Address) OsConstants.AF_INET else OsConstants.AF_INET6
         return try {
-            ServerSocket().use { socket ->
-                socket.bind(InetSocketAddress(LOCAL_ADB_HOST, port), 1)
+            val socket = Os.socket(family, OsConstants.SOCK_STREAM, 0)
+            try {
+                Os.bind(socket, endpoint.address, endpoint.port)
+                false
+            } finally {
+                Os.close(socket)
             }
-            false
-        } catch (_: Exception) {
-            true
+        } catch (error: ErrnoException) {
+            error.errno == OsConstants.EADDRINUSE
         }
     }
 
@@ -294,11 +319,11 @@ class AirMdnsDiscovery(
             if (buffer.remaining() < 10) return -1
             val type = buffer.short.toInt() and 0xffff
             buffer.short
-            buffer.int
+            val ttl = buffer.int
             val dataLength = buffer.short.toInt() and 0xffff
             if (buffer.remaining() < dataLength) return -1
             val dataStart = buffer.position()
-            if (type == DNS_TYPE_SRV && name.endsWith(expectedSuffix) && dataLength >= 6) {
+            if (type == DNS_TYPE_SRV && ttl != 0 && name.endsWith(expectedSuffix) && dataLength >= 6) {
                 buffer.short
                 buffer.short
                 return buffer.short.toInt() and 0xffff
@@ -359,7 +384,6 @@ class AirMdnsDiscovery(
     }
 
     private companion object {
-        const val LOCAL_ADB_HOST = "127.0.0.1"
         const val MDNS_ADDR = "224.0.0.251"
         const val MDNS_PORT = 5353
         const val DNS_HEADER_LENGTH = 12
@@ -369,9 +393,78 @@ class AirMdnsDiscovery(
         const val DNS_TYPE_SRV = 33
         const val MAX_DNS_NAME_LABELS = 64
         const val RAW_MDNS_PACKET_SIZE = 1500
-        const val RAW_MDNS_TIMEOUT_MS = 2_000
         const val ENDPOINT_READY_ATTEMPTS = 20
         const val ENDPOINT_READY_RETRY_MS = 150L
-        val LOCAL_WIFI_INTERFACE_MARKERS = listOf("wlan", "wifi", "wl")
+        const val MAX_PENDING_PORTS = 8
     }
+}
+
+internal fun localWifiAddresses(context: Context): List<InetAddress> = runCatching {
+    val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    @Suppress("DEPRECATION") // The phone can have Wi-Fi even when it is not the default network.
+    connectivity.allNetworks.flatMap { network ->
+        val wifi = connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        if (wifi) connectivity.getLinkProperties(network)?.linkAddresses.orEmpty().map { it.address }
+        else emptyList()
+    }.distinct()
+}.getOrDefault(emptyList())
+
+internal fun localAdbCandidates(
+    advertised: List<InetAddress>,
+    wifi: List<InetAddress>,
+    loopbackOnly: Boolean
+): List<InetAddress> {
+    val local = advertised.filter { it.isLoopbackAddress || it in wifi }
+    if (local.isEmpty()) return emptyList()
+    // Keep the existing IPv4 loopback path first. Retain the verified address and its IPv6 scope.
+    val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+    return if (loopbackOnly) listOf(loopback) else (listOf(loopback) + local).distinct()
+}
+
+internal fun InetAddress.localAdbAddressKind(): String = if (isLoopbackAddress) "loopback" else "wifi"
+
+/** Android's legacy NSD backend allows a single active resolution per client. */
+@Singleton
+class AirNsdResolver @Inject constructor() {
+    private val mutex = Mutex()
+
+    @Suppress("DEPRECATION") // The oldest supported Android versions use ResolveListener.
+    suspend fun resolve(
+        manager: NsdManager,
+        service: NsdServiceInfo,
+        isCurrent: () -> Boolean,
+        onDiagnostic: (String) -> Unit
+    ): NsdServiceInfo? = mutex.withLock {
+        repeat(3) { attempt ->
+            if (!isCurrent()) return@withLock null
+            val result = CompletableDeferred<Resolution>()
+            try {
+                manager.resolveService(service, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(service: NsdServiceInfo, errorCode: Int) {
+                        result.complete(Resolution(errorCode = errorCode))
+                    }
+
+                    override fun onServiceResolved(service: NsdServiceInfo) {
+                        result.complete(Resolution(service = service))
+                    }
+                })
+            } catch (error: Exception) {
+                onDiagnostic("nsd_resolve_exception ${error.javaClass.simpleName}")
+                return@withLock null
+            }
+            val response = withTimeoutOrNull(6_000L) { result.await() }
+            if (!isCurrent()) return@withLock null
+            if (response == null) {
+                onDiagnostic("nsd_resolve_timeout")
+                return@withLock null
+            }
+            response.service?.let { return@withLock it }
+            onDiagnostic("nsd_resolve_failed code=${response.errorCode}")
+            if (response.errorCode != NsdManager.FAILURE_ALREADY_ACTIVE || attempt == 2) return@withLock null
+            delay(250L)
+        }
+        null
+    }
+
+    private data class Resolution(val service: NsdServiceInfo? = null, val errorCode: Int? = null)
 }

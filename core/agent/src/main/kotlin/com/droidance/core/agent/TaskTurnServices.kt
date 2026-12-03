@@ -142,7 +142,7 @@ internal class TaskTurnServices @Inject constructor(
         val submissionTools = if (adaptiveReasoningAvailable()) {
             val hinted = ReasoningEffortProtocol.addParameter(metadataCarriers,
                 ruleConfigManager.readMarkdownSection("agent_core.md", "next_reasoning_effort_parameter"),
-                reasoningControlPolicy()).associate { it.name to it.parameters.getValue(ReasoningEffortProtocol.ARGUMENT) }
+                effectiveReasoningControlPolicy()).associate { it.name to it.parameters.getValue(ReasoningEffortProtocol.ARGUMENT) }
             titledTools.map { tool -> hinted[tool.name]?.let { tool.copy(parameters = tool.parameters +
                 (ReasoningEffortProtocol.ARGUMENT to it)) } ?: tool }
         } else titledTools
@@ -163,6 +163,9 @@ internal class TaskTurnServices @Inject constructor(
     internal fun reasoningControlPolicy(): ReasoningControlPolicy = Json.decodeFromString<ReasoningControlPolicy>(
         ruleConfigManager.readMarkdownSection("agent_core.md", "reasoning_control_policy")
     ).also { it.validate() }
+
+    internal fun effectiveReasoningControlPolicy(): ReasoningControlPolicy =
+        reasoningControlPolicy().effectiveFor(llmRouter.explicitReasoningEfforts()).also { it.validate() }
 
     internal fun adaptiveReasoningAvailable(): Boolean =
         llmRouter.explicitReasoningEfforts().any { it in reasoningControlPolicy().adaptiveEfforts }

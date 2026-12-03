@@ -8,6 +8,19 @@ Record a notable change in `Unreleased` within the same pull request that implem
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-02
+
+### Fixed
+
+- Keep running tasks alive when Android rejects a framework content observer in the background device process.
+
+## [0.4.0] - 2026-12-02
+
+- Connect through an existing local ADB port using automatic discovery or manual port entry.
+- Enter wireless debugging codes in split screen, a floating window, or from a Quick Settings tile.
+- Use native Gemini and Anthropic Messages APIs, with thinking controls and adaptive reasoning on supported models.
+- Improve screen observation and fix message handling while a task is starting.
+
 ## [0.3.2] - 2026-11-24
 
 ### Fixed
@@ -195,9 +208,15 @@ Known issue: Text replacement can intermittently retain previous text when editi
 
 First public release.
 
-[Unreleased]: https://github.com/YbbLab/Droidance/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/YbbLab/Droidance/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/YbbLab/Droidance/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/YbbLab/Droidance/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/YbbLab/Droidance/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/YbbLab/Droidance/compare/v0.2.3...v0.3.0
+[0.2.3]: https://github.com/YbbLab/Droidance/compare/v0.2.2...v0.2.3
+[0.2.2]: https://github.com/YbbLab/Droidance/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/YbbLab/Droidance/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/YbbLab/Droidance/compare/v0.1.10...v0.2.0
 [0.1.10]: https://github.com/YbbLab/Droidance/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/YbbLab/Droidance/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/YbbLab/Droidance/compare/v0.1.7...v0.1.8

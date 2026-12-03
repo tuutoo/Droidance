@@ -22,6 +22,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,9 +49,11 @@ class AirModePairingManager @Inject constructor(
     private val notificationController: AirModeNotificationController,
     private val debugLogAppender: DebugLogAppender,
     private val lifecycleGate: AdbLifecycleGate,
-    private val rootConnection: RootConnectionManager
+    private val rootConnection: RootConnectionManager,
+    private val nsdResolver: AirNsdResolver
 ) {
     enum class PairingState { IDLE, DISCOVERING, AWAITING_CODE, PAIRING, CONNECTING, CONNECTED }
+    enum class PairingInput { NOTIFICATION, APP }
     enum class PairingTrustState { UNPAIRED, PAIRED, PAIRING_REQUIRED }
     enum class ShellHealthState { UNKNOWN, READY, DOWN }
 
@@ -105,6 +109,7 @@ class AirModePairingManager @Inject constructor(
     }
 
     private val prefs = context.getSharedPreferences("droidance_settings", Context.MODE_PRIVATE)
+    private val pairingEvents = ArrayDeque<String>()
     private val _persistenceEnabled = MutableStateFlow(prefs.getBoolean(KEY_PERSISTENCE, false))
     val persistenceEnabled: StateFlow<Boolean> = _persistenceEnabled.asStateFlow()
     val shouldMaintainResidentChannel: Boolean get() = !automaticReconnectSuspended
@@ -135,8 +140,13 @@ class AirModePairingManager @Inject constructor(
     val isPreviouslyPaired: Boolean
         get() = _pairingTrustState.value == PairingTrustState.PAIRED && privateKeyFile().exists()
 
-    @Volatile private var pendingHost: String? = null
-    @Volatile private var pendingPort: Int = 0
+    @Volatile private var pairingInput = PairingInput.NOTIFICATION
+    @Volatile private var pairingClient: AirPairingClient? = null
+    private var inAppPairingWindows = 0
+    private var pendingPairingEndpoints = emptyList<InetSocketAddress>()
+    private var earlyConnectDiscovery: AirMdnsDiscovery? = null
+    private var earlyConnectTimeout: Job? = null
+    private var earlyConnectEndpoints = emptyList<InetSocketAddress>()
     @Volatile private var activeConnection: AirAdbClient? = null
     @Volatile private var activeEndpoint: ActiveAirEndpoint? = null
     @Volatile private var pairingTimeoutJob: Job? = null
@@ -291,8 +301,10 @@ class AirModePairingManager @Inject constructor(
         else -> PairingTrustState.UNPAIRED
     }
 
-    private fun loadOrCreateAdbKey(): AirAdbKey =
-        AirAdbKey.loadOrCreate(privateKeyFile(), publicKeyFile())
+    private fun loadOrCreateAdbKey(replaceInvalidKey: Boolean = false): AirAdbKey =
+        AirAdbKey.loadOrCreate(privateKeyFile(), publicKeyFile(), replaceInvalidKey) { reason ->
+            logPairingEvent("AIR local key rejected: $reason")
+        }
 
     fun shellHealthSnapshot(): ShellHealthSnapshot = ShellHealthSnapshot(
         state = shellHealthState,
@@ -326,56 +338,105 @@ class AirModePairingManager @Inject constructor(
     fun notificationAvailability(): AirPairingNotificationAvailability =
         notificationController.availability()
 
-    fun startDiscovery(): Boolean {
-        automaticReconnectSuspended = false
-        if (_state.value in setOf(PairingState.DISCOVERING, PairingState.AWAITING_CODE) && queuedPairCode == null) {
-            return refreshPairingNotificationIfAwaiting()
+    @Synchronized
+    fun startDiscovery(input: PairingInput = PairingInput.NOTIFICATION): Boolean {
+        val looking = _state.value in setOf(PairingState.DISCOVERING, PairingState.AWAITING_CODE)
+        if (!looking && _state.value != PairingState.IDLE) return false
+        if (input == PairingInput.NOTIFICATION) {
+            val availability = notificationController.availability()
+            if (availability != AirPairingNotificationAvailability.AVAILABLE) {
+                if (!looking || pairingInput == input) _failure.value = pairingNotificationFailure(availability)
+                return false
+            }
         }
-        if (_state.value != PairingState.IDLE) return false
-        val notificationAvailability = notificationController.availability()
-        if (notificationAvailability != AirPairingNotificationAvailability.AVAILABLE) {
-            _failure.value = pairingNotificationFailure(notificationAvailability)
-            logPairingEvent(
-                "AIR pairing discovery withheld: notification=${notificationAvailability.name.lowercase()}"
-            )
+        if (!looking) {
+            automaticReconnectSuspended = false
+            _failure.value = null
+            clearPendingPairingEndpoint()
+            stopConnectAttempt()
+            _state.value = PairingState.DISCOVERING
+        }
+        if (pairingInput != input) _failure.value = null
+        pairingInput = input
+        if (input == PairingInput.APP) {
+            notificationController.cancel()
+        } else if (!showPairingCodeNotification(alert = false)) {
             return false
         }
-        _failure.value = null
-        queuedPairCode = null
-        clearPendingPairingEndpoint()
-        stopConnectAttempt()
-        _state.value = PairingState.DISCOVERING
-        logPairingEvent("AIR pairing discovery started")
-        logPairingEvent("AIR environment manufacturer=${android.os.Build.MANUFACTURER} " +
-            "model=${android.os.Build.MODEL} android=${android.os.Build.VERSION.RELEASE} " +
-            "sdk=${android.os.Build.VERSION.SDK_INT} build=${android.os.Build.DISPLAY.take(120)} " +
-            "usb=${isUsbDebuggingEnabled()} wireless=${isWirelessDebuggingEnabled()} " +
-            "notifications=${notificationAvailability()}")
-        // Prepare a silent RemoteInput while foreground so it remains usable if frozen.
-        // Alert only after discovering the service opened by the system pairing-code dialog.
-        if (!showPairingCodeNotification(alert = false)) return false
-        // Connecting before pairing grants trust can reject the new key and reset this flow.
-        // Start ADB connection discovery only after the pairing protocol succeeds.
-        startPairingDiscovery()
+        if (!looking) logPairingEvent("AIR pairing discovery started input=${input.name.lowercase()}")
+        startEarlyConnectDiscovery()
+        if (_state.value == PairingState.DISCOVERING && pairingDiscoveryRefreshJob?.isActive != true) {
+            startPairingDiscovery()
+        }
         return true
     }
+
+    /** Opening system Settings normally creates a new pairing dialog on a new port. */
+    @Synchronized
+    fun prepareInAppPairingSettings() {
+        if (pairingInput != PairingInput.APP ||
+            _state.value !in setOf(PairingState.DISCOVERING, PairingState.AWAITING_CODE)) return
+        clearPendingPairingEndpoint()
+        _state.value = PairingState.DISCOVERING
+        startPairingDiscovery()
+        startEarlyConnectDiscovery()
+    }
+
+    @Synchronized
+    fun openInAppPairing() {
+        inAppPairingWindows += 1
+        if (!isPreviouslyPaired) startDiscovery(PairingInput.APP)
+    }
+
+    /** Close unused in-app discovery after the last keypad leaves. A submitted code can finish. */
+    @Synchronized
+    fun closeInAppPairing() {
+        inAppPairingWindows = (inAppPairingWindows - 1).coerceAtLeast(0)
+        if (inAppPairingWindows == 0 && pairingInput == PairingInput.APP &&
+            _state.value in setOf(PairingState.DISCOVERING, PairingState.AWAITING_CODE)) stopDiscovery()
+    }
+
+    @Synchronized
+    fun submitInAppPairingCode(code: String): Boolean {
+        if (pairingInput != PairingInput.APP || !isPairingCode(code)) return false
+        return requestPairing(code)
+    }
+
+    private fun isPairingCode(code: String): Boolean = code.length == 6 && code.all { it in '0'..'9' }
+
+    private fun waitingForPairingEndpoint(): Boolean = pendingPairingEndpoints.isEmpty() &&
+        (_state.value == PairingState.DISCOVERING || (_state.value == PairingState.PAIRING && queuedPairCode != null))
 
     private fun startPairingDiscovery() {
         pairingDiscoveryRefreshJob?.cancel()
         installPairingDiscovery()
         pairingDiscoveryRefreshJob = appScope.launch {
-            while (_state.value == PairingState.DISCOVERING && pendingPort <= 0) {
+            repeat(6) {
                 delay(PAIRING_DISCOVERY_REFRESH_MS)
-                if (_state.value != PairingState.DISCOVERING || pendingPort > 0) break
-                logPairingEvent("AIR pairing mDNS: discovery_refresh")
-                pairingDiscovery?.stop()
-                pairingDiscovery = null
+                synchronized(this@AirModePairingManager) {
+                    if (!waitingForPairingEndpoint()) return@launch
+                    pairingDiscoveryGeneration.incrementAndGet()
+                    pairingDiscovery?.stop()
+                    pairingDiscovery = null
+                }
                 delay(PAIRING_DISCOVERY_RESTART_GAP_MS)
-                if (_state.value == PairingState.DISCOVERING && pendingPort <= 0) {
+                synchronized(this@AirModePairingManager) {
+                    if (!waitingForPairingEndpoint()) return@launch
                     installPairingDiscovery()
                 }
             }
+            synchronized(this@AirModePairingManager) {
+                if (_state.value == PairingState.DISCOVERING) stopPairingDiscovery()
+            }
         }
+    }
+
+    private fun stopPairingDiscovery() {
+        pairingDiscoveryGeneration.incrementAndGet()
+        pairingDiscoveryRefreshJob?.cancel()
+        pairingDiscoveryRefreshJob = null
+        pairingDiscovery?.stop()
+        pairingDiscovery = null
     }
 
     private fun installPairingDiscovery() {
@@ -385,45 +446,83 @@ class AirModePairingManager @Inject constructor(
             context = context,
             appScope = appScope,
             serviceType = TLS_PAIRING_SERVICE,
-            onResolved = { host, port ->
-                if (
-                    _state.value != PairingState.DISCOVERING ||
-                    generation != pairingDiscoveryGeneration.get()
-                ) return@AirMdnsDiscovery
-                pendingHost = preferLocalAdbHost(host)
-                pendingPort = port
-                val queued = queuedPairCode
-                if (queued != null) {
-                    doExecutePairing(pendingHost ?: LOCAL_ADB_HOST, port, queued)
-                } else {
-                    moveToAwaitingCode()
+            onResolved = { endpoints ->
+                synchronized(this) {
+                    if (!waitingForPairingEndpoint() || generation != pairingDiscoveryGeneration.get()) {
+                        return@AirMdnsDiscovery
+                    }
+                    val queued = queuedPairCode
+                    if (queued != null) {
+                        doExecutePairing(endpoints, queued, rediscoverOnEndpointFailure = false)
+                    } else {
+                        pendingPairingEndpoints = endpoints
+                        moveToAwaitingCode()
+                    }
                 }
             },
-            onDiagnostic = { detail -> logPairingEvent("AIR pairing mDNS: $detail") }
+            onDiagnostic = { detail -> logPairingEvent("AIR pairing mDNS: $detail") },
+            resolver = nsdResolver
         ).also { it.start() }
     }
 
-    fun stopDiscovery() {
-        pairingAttemptGeneration.incrementAndGet()
-        discoveryTimeoutJob?.cancel()
-        discoveryTimeoutJob = null
-        pairingDiscoveryGeneration.incrementAndGet()
-        queuedPairCode = null
-        clearPendingPairingEndpoint()
-        pairingDiscoveryRefreshJob?.cancel()
-        pairingDiscoveryRefreshJob = null
-        pairingDiscovery?.stop()
-        pairingDiscovery = null
-        if (_state.value !in setOf(PairingState.CONNECTED, PairingState.PAIRING)) {
-            notificationController.cancel()
-            _state.value = PairingState.IDLE
+    /** Gather the connection port while Settings is open. TCP starts only after pairing succeeds. */
+    private fun startEarlyConnectDiscovery() {
+        if (earlyConnectDiscovery != null || wifiTransportAvailable == false) return
+        lateinit var discovery: AirMdnsDiscovery
+        discovery = AirMdnsDiscovery(
+            context, appScope, TLS_CONNECT_SERVICE,
+            onResolved = { endpoints ->
+                synchronized(this) {
+                    if (earlyConnectDiscovery === discovery) earlyConnectEndpoints = endpoints
+                }
+            },
+            onDiagnostic = { logPairingEvent("AIR early connection mDNS: $it") },
+            resolver = nsdResolver,
+            onLocalServiceLost = {
+                synchronized(this) {
+                    if (earlyConnectDiscovery === discovery) stopEarlyConnectDiscovery()
+                }
+            }
+        )
+        earlyConnectDiscovery = discovery
+        discovery.start()
+        earlyConnectTimeout = appScope.launch {
+            delay(60_000L)
+            synchronized(this@AirModePairingManager) {
+                if (earlyConnectDiscovery === discovery) stopEarlyConnectDiscovery()
+            }
         }
     }
 
-    // Called when user submits the 6-digit pairing code from the notification.
-    // The code is used by the system's wireless debugging pairing protocol (SPAKE2+).
-    // After submitting, we discover the ADB connect port and attempt connection
-    // using the pre-generated key pair (which the system will trust post-pairing).
+    private fun stopEarlyConnectDiscovery() {
+        earlyConnectTimeout?.cancel()
+        earlyConnectTimeout = null
+        earlyConnectDiscovery?.stop()
+        earlyConnectDiscovery = null
+        earlyConnectEndpoints = emptyList()
+    }
+
+    @Synchronized
+    fun stopDiscovery() {
+        if (_state.value !in setOf(PairingState.DISCOVERING, PairingState.AWAITING_CODE, PairingState.PAIRING)) return
+        clearPairingAttempt()
+        stopEarlyConnectDiscovery()
+        notificationController.cancel()
+        _state.value = PairingState.IDLE
+    }
+
+    private fun clearPairingAttempt() {
+        pairingAttemptGeneration.incrementAndGet()
+        pairingClient?.runCatching { close() }
+        pairingClient = null
+        pairingTimeoutJob?.cancel()
+        pairingTimeoutJob = null
+        discoveryTimeoutJob?.cancel()
+        discoveryTimeoutJob = null
+        queuedPairCode = null
+        clearPendingPairingEndpoint()
+        stopPairingDiscovery()
+    }
 
     fun reconnect(port: Int? = null): Boolean {
         if (port != null && port !in 1..65535) {
@@ -454,8 +553,13 @@ class AirModePairingManager @Inject constructor(
         } else if (_state.value == PairingState.IDLE) reconnect()
     }
 
+    @Synchronized
     fun onWifiNetworkChanged(trigger: String, wifiAvailable: Boolean) {
         wifiTransportAvailable = wifiAvailable
+        stopEarlyConnectDiscovery()
+        if (wifiAvailable && _state.value in setOf(PairingState.DISCOVERING, PairingState.AWAITING_CODE, PairingState.PAIRING)) {
+            startEarlyConnectDiscovery()
+        }
         if (rootConnection.currentMethod != DeviceConnectionMethod.WIRELESS) return
         debugLogAppender.appendEvent(
             "AIR wifi_transport_changed(trigger=${trigger.take(40)}, available=$wifiAvailable, " +
@@ -497,6 +601,7 @@ class AirModePairingManager @Inject constructor(
         }.getOrDefault(false)
     }
 
+    @Synchronized
     fun requestPairingFromNotification(
         session: String?,
         input: String?,
@@ -509,7 +614,8 @@ class AirModePairingManager @Inject constructor(
                 "app_locales=${ContextCompat.getContextForLanguage(context).resources.configuration.locales.toLanguageTags()} " +
                 "sdk=${android.os.Build.VERSION.SDK_INT}"
         )
-        if (session == null || session != notificationController.currentPairingSession()) {
+        if (pairingInput != PairingInput.NOTIFICATION || session == null ||
+            session != notificationController.currentPairingSession()) {
             record("stale_session")
             return
         }
@@ -520,13 +626,14 @@ class AirModePairingManager @Inject constructor(
         val code = input?.trim()
         val failure = when {
             input == null -> AirPairingFailure.NOTIFICATION_INPUT_MISSING
-            code == null || code.length != 6 || !code.all { it in '0'..'9' } -> AirPairingFailure.INVALID_PAIRING_CODE
+            code == null || !isPairingCode(code) -> AirPairingFailure.INVALID_PAIRING_CODE
             else -> null
         }
         if (failure != null) {
             record(if (!hasResults) "missing_results" else if (input == null) "missing_field" else "invalid_input")
             _failure.value = failure
-            notificationController.showPairingFailure(failure, allowRetry = true)
+            notificationController.cancel()
+            showPairingCodeNotification(alert = true)
             return
         }
         if (_state.value == PairingState.IDLE && !isPreviouslyPaired) {
@@ -540,44 +647,44 @@ class AirModePairingManager @Inject constructor(
         requestPairing(checkNotNull(code))
     }
 
-    private fun requestPairing(code: String) {
-        if (code.length != 6 || !code.all { it in '0'..'9' }) {
-            _failure.value = AirPairingFailure.INVALID_PAIRING_CODE
-            runCatching { notificationController.showInvalidPairingCode() }
-            return
-        }
-        if (_state.value !in setOf(PairingState.DISCOVERING, PairingState.AWAITING_CODE)) {
-            _failure.value = AirPairingFailure.PAIRING_REQUEST_UNAVAILABLE
-            runCatching { notificationController.showPairingUnavailable() }
-            return
-        }
+    private fun requestPairing(code: String): Boolean {
+        if (_state.value !in setOf(PairingState.DISCOVERING, PairingState.AWAITING_CODE)) return false
         _failure.value = null
+        startEarlyConnectDiscovery()
+        val endpoints = pendingPairingEndpoints
+        if (endpoints.isNotEmpty()) {
+            doExecutePairing(endpoints, code, rediscoverOnEndpointFailure = true)
+        } else {
+            waitForPairingService(code)
+        }
+        return true
+    }
+
+    private fun waitForPairingService(code: String) {
         queuedPairCode = code
-        // The system allocates a fresh pairing port when its code dialog is reopened. Never
-        // bind a submitted code to the endpoint that happened to be discovered earlier.
-        pairingDiscoveryGeneration.incrementAndGet()
         clearPendingPairingEndpoint()
-        _state.value = PairingState.DISCOVERING
-        logPairingEvent("AIR pairing endpoint refresh requested for submitted code")
-        runCatching { notificationController.showPairingWaitingForService() }
-        // Time the submitted request, not the user's time spent in system settings.
+        _state.value = PairingState.PAIRING
+        if (pairingInput == PairingInput.NOTIFICATION) {
+            runCatching { notificationController.showPairingWaitingForService() }
+        }
+        val generation = pairingAttemptGeneration.get()
         discoveryTimeoutJob?.cancel()
         discoveryTimeoutJob = appScope.launch {
-            delay(120_000)
-            if (_state.value == PairingState.DISCOVERING && queuedPairCode != null) {
-                resumePairingDiscovery(AirPairingFailure.PAIRING_SERVICE_NOT_FOUND,
-                    "AIR pairing endpoint discovery timed out after code submission")
+            delay(35_000L)
+            synchronized(this@AirModePairingManager) {
+                if (pairingAttemptGeneration.get() == generation && queuedPairCode != null) {
+                    resumePairingDiscovery(AirPairingFailure.PAIRING_SERVICE_NOT_FOUND,
+                        "AIR pairing endpoint discovery timed out after code submission")
+                }
             }
         }
         startPairingDiscovery()
     }
 
     private fun moveToAwaitingCode() {
-        if (showPairingCodeNotification(alert = true)) {
-            pairingDiscoveryRefreshJob?.cancel()
-            pairingDiscoveryRefreshJob = null
-            _state.value = PairingState.AWAITING_CODE
-        }
+        if (pairingInput == PairingInput.NOTIFICATION && !showPairingCodeNotification(alert = true)) return
+        stopPairingDiscovery()
+        _state.value = PairingState.AWAITING_CODE
     }
 
     private fun showPairingCodeNotification(alert: Boolean): Boolean {
@@ -595,7 +702,9 @@ class AirModePairingManager @Inject constructor(
         }
     }
 
+    @Synchronized
     fun refreshPairingNotificationIfAwaiting(): Boolean {
+        if (pairingInput != PairingInput.NOTIFICATION) return false
         if (_state.value !in setOf(PairingState.DISCOVERING, PairingState.AWAITING_CODE) || queuedPairCode != null) return false
         // Discovery can remain active after rejection or an invalid code. Restore RemoteInput
         // immediately without requiring another settings navigation or reusing a stale endpoint.
@@ -616,98 +725,105 @@ class AirModePairingManager @Inject constructor(
                 AirPairingFailure.NOTIFICATION_POST_FAILED
         }
 
+    /** Includes recent state transitions, with pairing codes and credentials held outside the log. */
+    fun pairingDiagnostic(): String = synchronized(pairingEvents) {
+        ("Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})" +
+            " | state=${_state.value} | trust=${_pairingTrustState.value} | failure=${_failure.value}" +
+            " | wireless=${isWirelessDebuggingEnabled()}") + "\n" + pairingEvents.joinToString("\n")
+    }
+
     private fun logPairingEvent(event: String) {
         val diagnostic = "$event [state=${_state.value} trust=${_pairingTrustState.value} " +
             "failure=${_failure.value} wifi=$wifiTransportAvailable]"
+        synchronized(pairingEvents) {
+            if (pairingEvents.size >= 32) pairingEvents.removeFirst()
+            pairingEvents.addLast(diagnostic)
+        }
         debugLogAppender.appendEvent(diagnostic)
         debugLogAppender.appendPersistentEvent("air-pairing", diagnostic)
     }
 
     private fun clearPendingPairingEndpoint() {
-        pendingHost = null
-        pendingPort = 0
+        pendingPairingEndpoints = emptyList()
     }
 
     private fun resumePairingDiscovery(failure: AirPairingFailure, diagnostic: String) {
-        pairingAttemptGeneration.incrementAndGet()
-        pairingTimeoutJob?.cancel()
-        pairingTimeoutJob = null
-        pairingDiscoveryGeneration.incrementAndGet()
-        discoveryTimeoutJob?.cancel()
-        discoveryTimeoutJob = null
-        queuedPairCode = null
-        clearPendingPairingEndpoint()
+        clearPairingAttempt()
         _failure.value = failure
         _state.value = PairingState.DISCOVERING
         logPairingEvent(diagnostic)
-        runCatching { notificationController.showPairingFailure(failure, allowRetry = true) }
-        startPairingDiscovery()
+        if (pairingInput == PairingInput.NOTIFICATION) showPairingCodeNotification(alert = true)
+        if (_state.value == PairingState.DISCOVERING) startPairingDiscovery()
     }
 
-    private fun doExecutePairing(host: String, port: Int, code: String) {
-        val attemptGeneration = pairingAttemptGeneration.incrementAndGet()
-        queuedPairCode = null
-        discoveryTimeoutJob?.cancel()
-        discoveryTimeoutJob = null
+    private fun doExecutePairing(endpoints: List<InetSocketAddress>, code: String, rediscoverOnEndpointFailure: Boolean) {
+        clearPairingAttempt()
+        val generation = pairingAttemptGeneration.get()
         _failure.value = null
-        runCatching { notificationController.showPairingSubmitted() }
-        pairingDiscoveryRefreshJob?.cancel()
-        pairingDiscoveryRefreshJob = null
         _state.value = PairingState.PAIRING
-        pairingTimeoutJob?.cancel()
-        pairingTimeoutJob = appScope.launch(Dispatchers.IO) {
-            delay(20_000)
-            if (_state.value == PairingState.PAIRING &&
-                pairingAttemptGeneration.get() == attemptGeneration) {
-                resumePairingDiscovery(
-                    AirPairingFailure.PAIRING_TIMEOUT,
-                    "AIR pairing timed out while waiting for the system pairing service"
-                )
+        if (pairingInput == PairingInput.NOTIFICATION) runCatching { notificationController.showPairingSubmitted() }
+        pairingTimeoutJob = appScope.launch {
+            delay(20_000L)
+            synchronized(this@AirModePairingManager) {
+                if (pairingAttemptGeneration.get() == generation) {
+                    resumePairingDiscovery(AirPairingFailure.PAIRING_TIMEOUT, "AIR pairing protocol timed out")
+                }
             }
         }
         appScope.launch(Dispatchers.IO) {
-            val adbKey = loadOrCreateAdbKey()
-            runCatching {
-                AirPairingClient(host, port, code, adbKey).pair()
-            }.onSuccess { success ->
-                if (pairingAttemptGeneration.get() != attemptGeneration) return@onSuccess
-                pairingTimeoutJob?.cancel()
-                pairingTimeoutJob = null
-                if (success) {
-                    markPairingTrusted()
-                    runCatching { notificationController.showPairingSucceeded() }
-                    _state.value = PairingState.CONNECTING
-                    startConnectDiscovery()
-                } else {
-                    resumePairingDiscovery(
-                        AirPairingFailure.PAIRING_REJECTED,
-                        "AIR pairing was rejected by the system pairing service"
-                    )
+            val result = runCatching {
+                val adbKey = loadOrCreateAdbKey(replaceInvalidKey = true)
+                var endpointError: PairingEndpointException? = null
+                for (endpoint in endpoints) {
+                    val host = checkNotNull(endpoint.address.hostAddress)
+                    val port = endpoint.port
+                    val client = AirPairingClient(host, port, code, adbKey)
+                    synchronized(this@AirModePairingManager) {
+                        if (pairingAttemptGeneration.get() != generation) {
+                            client.close()
+                            return@launch
+                        }
+                        pairingClient = client
+                    }
+                    try {
+                        logPairingEvent("AIR pairing protocol started address=${endpoint.address.localAdbAddressKind()} port=$port")
+                        return@runCatching client.pair()
+                    } catch (error: PairingEndpointException) {
+                        endpointError = error
+                    }
                 }
-            }.onFailure { e ->
-                if (pairingAttemptGeneration.get() != attemptGeneration) return@onFailure
-                resumePairingDiscovery(
-                    AirPairingFailure.PAIRING_CONNECTION_FAILED,
-                    "AIR pairing connection failed: ${e::class.java.simpleName}: ${e.message.orEmpty().take(120)}"
-                )
+                throw checkNotNull(endpointError)
+            }
+            synchronized(this@AirModePairingManager) {
+                if (pairingAttemptGeneration.get() != generation) return@launch
+                clearPairingAttempt()
+                val error = result.exceptionOrNull()
+                when {
+                    result.getOrNull() == true -> {
+                        markPairingTrusted()
+                        if (pairingInput == PairingInput.NOTIFICATION) {
+                            runCatching { notificationController.showPairingConnecting() }
+                        }
+                        val advertised = earlyConnectEndpoints
+                        stopEarlyConnectDiscovery()
+                        _state.value = PairingState.CONNECTING
+                        startConnectDiscovery(earlyEndpoints = advertised, justPaired = true)
+                    }
+                    error is PairingEndpointException && rediscoverOnEndpointFailure -> waitForPairingService(code)
+                    error is InvalidAdbPrivateKeyException -> resumePairingDiscovery(
+                        AirPairingFailure.ADB_KEY_UNAVAILABLE, "AIR pairing key unavailable: ${error.diagnostic}")
+                    error != null -> resumePairingDiscovery(
+                        AirPairingFailure.PAIRING_CONNECTION_FAILED, "AIR pairing failed: ${error.javaClass.simpleName}")
+                    else -> resumePairingDiscovery(AirPairingFailure.PAIRING_REJECTED, "AIR pairing code rejected")
+                }
             }
         }
     }
-
-    @Suppress("DEPRECATION")
-    private fun getWifiIpAddress(): String? = runCatching {
-        val wm = context.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-        val ip = wm?.connectionInfo?.ipAddress?.takeIf { it != 0 } ?: return null
-        "${ip and 0xFF}.${(ip shr 8) and 0xFF}.${(ip shr 16) and 0xFF}.${(ip shr 24) and 0xFF}"
-    }.getOrNull()
 
     private fun getAdbWifiPort(): Int? = runCatching {
         android.provider.Settings.Global.getString(context.contentResolver, "adb_wifi_port")
             ?.toIntOrNull()?.takeIf { it > 0 }
     }.getOrNull()
-
-    private fun preferLocalAdbHost(discoveredHost: String?): String =
-        discoveredHost?.takeIf { it == LOCAL_ADB_HOST } ?: LOCAL_ADB_HOST
 
     private fun isConnectionBlockedByPairingRequirement(): Boolean =
         !isPreviouslyPaired || _state.value in setOf(
@@ -887,7 +1003,7 @@ class AirModePairingManager @Inject constructor(
         if (!output.contains(AIR_HEALTH_CHECK_MARKER) && isShellReady) markShellDown("AIR recovery probe failed")
     }
 
-    private suspend fun doConnect(host: String, port: Int, source: String, generation: Long) = connectionMutex.withLock {
+    private suspend fun doConnect(host: String, port: Int, source: String, generation: Long): Unit = connectionMutex.withLock {
         currentCoroutineContext().ensureActive()
         check(generation == connectAttemptGeneration.get() && !automaticReconnectSuspended && !isConnectionBlockedByPairingRequirement()) {
             "ADB pairing authorization must be restored before reconnecting"
@@ -901,22 +1017,9 @@ class AirModePairingManager @Inject constructor(
         activeEndpoint = null
         val endpoint = ActiveAirEndpoint(host = host, port = port, source = source)
         val local = source == LOCAL_PORT_SOURCE
-        val connection = AirAdbClient(host, port, adbKey, allowUserAuthorization = local)
+        val connection = AirAdbClient(host, port, adbKey, allowUserAuthorization = local, requireTls = !local)
         try {
-            try {
-                connection.connect()
-            } catch (error: Throwable) {
-                if (generation == connectAttemptGeneration.get() && !automaticReconnectSuspended &&
-                    !local && AirAdbConnectionFailurePolicy.requiresPairing(error)) {
-                    markPairingRequired(
-                        connection,
-                        "ADB authorization rejected: ${error.message.orEmpty().take(120)}"
-                    )
-                } else {
-                    connection.runCatching { close() }
-                }
-                throw error
-            }
+            connection.connect()
             currentCoroutineContext().ensureActive()
             val healthOutput = runCatching {
                 connection.shell(AIR_HEALTH_CHECK_COMMAND)
@@ -946,13 +1049,9 @@ class AirModePairingManager @Inject constructor(
                 )
                 throw error
             }
-            if (!identityOutput.contains("uid=")) {
-                failConnection(
-                    connection,
-                    AirPairingFailure.ADB_IDENTITY_RESPONSE_MISSING,
-                    "ADB shell identity check did not return uid"
-                )
-                throw IllegalStateException("ADB shell identity check did not return uid")
+            if (!identityOutput.startsWith("uid=2000(") || !identityOutput.contains("gid=2000(")) {
+                failConnection(connection, AirPairingFailure.ADB_WRONG_IDENTITY, "ADB did not start as Android shell")
+                throw IllegalStateException("ADB shell identity required")
             }
             val packageName = context.packageName
             val permissionOutput = runCatching {
@@ -993,67 +1092,119 @@ class AirModePairingManager @Inject constructor(
             pairingTimeoutJob = null
             _failure.value = null
             _state.value = PairingState.CONNECTED
+            runCatching { notificationController.showPairingSucceeded() }
         } finally {
             if (activeConnection !== connection) connection.close()
         }
     }
 
-    private fun startConnectDiscovery(manualPort: Int? = null) {
+    private fun startConnectDiscovery(
+        manualPort: Int? = null,
+        earlyEndpoints: List<InetSocketAddress> = emptyList(),
+        justPaired: Boolean = false
+    ) {
         if (isConnectionBlockedByPairingRequirement() || automaticReconnectSuspended) return
         val generation = connectAttemptGeneration.incrementAndGet()
         connectScanJob?.cancel()
         connectDiscovery?.stop()
         connectDiscovery = null
         connectScanJob = appScope.launch(Dispatchers.IO) {
-            val localPort = savedLocalPort()?.takeIf { _persistenceEnabled.value }
-            if (localPort != null) {
-                val attempt = runCatching { doConnect(LOCAL_ADB_HOST, localPort, LOCAL_PORT_SOURCE, generation) }
-                    .onFailure { if (it !is CancellationException) recordLocalAttempt(localPort, "connect_failed:${it.javaClass.simpleName}:${it.message.orEmpty().take(120)}") }
-                currentCoroutineContext().ensureActive()
-                if (attempt.isSuccess && isShellReady) return@launch
-            }
-            if (!isWifiTransportAvailable()) {
-                _state.value = PairingState.IDLE
-                _failure.value = if (localPort != null) AirPairingFailure.LOCAL_ADB_CONNECTION_FAILED else AirPairingFailure.WIFI_UNAVAILABLE
-                scheduleReconnectIfPaired(CONNECT_RETRY_DELAY_MS)
-                return@launch
-            }
-            if (generation != connectAttemptGeneration.get() || isConnectionBlockedByPairingRequirement() || automaticReconnectSuspended) return@launch
-            _state.value = PairingState.CONNECTING
-            // Only the bootstrap path restores wireless debugging. Local reconnect never needs it.
-            ensureWirelessDebuggingEnabled()
-            connectDiscovery = AirMdnsDiscovery(
-                context = context, appScope = appScope, serviceType = TLS_CONNECT_SERVICE,
-                onResolved = { host, port ->
-                    if (generation == connectAttemptGeneration.get() && !isConnectionBlockedByPairingRequirement() && _state.value == PairingState.CONNECTING) {
-                        appScope.launch(Dispatchers.IO) { runCatching { doConnect(preferLocalAdbHost(host), port, "mdns", generation) } }
-                    }
-                },
-                onDiagnostic = { detail -> debugLogAppender.appendEvent("AIR connect mDNS: $detail") }
-            ).also { it.start() }
-            val ports = (listOfNotNull(manualPort) + AirAdbPortPolicy.connectPorts(
-                lastPort = prefs.getInt("air_last_connect_port", -1).takeIf { it in 1..65535 },
-                settingsPort = getAdbWifiPort()
-            )).distinct()
-            for (port in ports) {
-                for (host in listOfNotNull(LOCAL_ADB_HOST, getWifiIpAddress()).distinct()) {
+            fun isCurrent() = generation == connectAttemptGeneration.get() &&
+                _state.value == PairingState.CONNECTING &&
+                !isConnectionBlockedByPairingRequirement() && !automaticReconnectSuspended
+
+            var rejectedCurrentEndpoint = false
+            suspend fun tryEndpoint(host: String, port: Int, source: String, confirmed: Boolean = false): Boolean {
+                if (!isCurrent()) return false
+                var retryAuthorization = confirmed && justPaired
+                while (true) {
                     currentCoroutineContext().ensureActive()
-                    if (_state.value != PairingState.CONNECTING || isConnectionBlockedByPairingRequirement()) return@launch
-                    runCatching { doConnect(host, port, if (port == manualPort) "manual" else "port_scan", generation) }
-                    if (_state.value != PairingState.CONNECTING || isPairingRequired) return@launch
+                    try {
+                        doConnect(host, port, source, generation)
+                        return isShellReady
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (error: Exception) {
+                        val rejected = confirmed && AirAdbConnectionFailurePolicy.requiresPairing(error)
+                        if (rejected && retryAuthorization) {
+                            retryAuthorization = false
+                            delay(650L)
+                            if (!isCurrent()) return false
+                            continue
+                        }
+                        if (rejected) rejectedCurrentEndpoint = true
+                        logPairingEvent("AIR connect attempt failed: source=$source port=$port reason=${error.javaClass.simpleName}")
+                        return false
+                    }
                 }
             }
-            repeat(20) {
-                delay(1_000)
-                if (_state.value != PairingState.CONNECTING || isConnectionBlockedByPairingRequirement()) return@launch
+
+            try {
+                val localPort = savedLocalPort()?.takeIf { _persistenceEnabled.value }
+                if (localPort != null && tryEndpoint(LOCAL_ADB_HOST, localPort, LOCAL_PORT_SOURCE)) return@launch
+                if (!isCurrent()) return@launch
+                if (!isWifiTransportAvailable()) {
+                    _state.value = PairingState.IDLE
+                    _failure.value = if (localPort != null) AirPairingFailure.LOCAL_ADB_CONNECTION_FAILED else AirPairingFailure.WIFI_UNAVAILABLE
+                    scheduleReconnectIfPaired(CONNECT_RETRY_DELAY_MS)
+                    return@launch
+                }
+
+                // Only the bootstrap path restores wireless debugging. Local reconnect never needs it.
+                ensureWirelessDebuggingEnabled()
+                val settingsPort = getAdbWifiPort()
+                val ports = (listOfNotNull(manualPort) + AirAdbPortPolicy.connectPorts(
+                    lastPort = prefs.getInt("air_last_connect_port", -1).takeIf { it in 1..65535 },
+                    settingsPort = settingsPort
+                )).distinct()
+                val advertised = Channel<List<InetSocketAddress>>(Channel.CONFLATED)
+                synchronized(this@AirModePairingManager) {
+                    if (!isCurrent()) return@launch
+                    connectDiscovery = AirMdnsDiscovery(
+                        context, appScope, TLS_CONNECT_SERVICE,
+                        onResolved = { advertised.trySend(it) },
+                        onDiagnostic = { logPairingEvent("AIR connection mDNS: $it") },
+                        resolver = nsdResolver
+                    ).also { it.start() }
+                }
+                for (port in ports) {
+                    val confirmed = port == manualPort || port == settingsPort
+                    val source = if (port == manualPort) "manual" else "known_port"
+                    val hosts = (listOf(LOCAL_ADB_HOST) + localWifiAddresses(context).mapNotNull { it.hostAddress }).distinct()
+                    for (host in hosts) if (tryEndpoint(host, port, source, confirmed)) return@launch
+                }
+                for (endpoint in earlyEndpoints) {
+                    val host = endpoint.address.hostAddress ?: continue
+                    if (tryEndpoint(host, endpoint.port, "pairing_mdns")) return@launch
+                }
+                if (!isCurrent()) return@launch
+                val endpoints = withTimeoutOrNull(20_000L) { advertised.receive() }.orEmpty()
+                val foundEndpoint = ports.isNotEmpty() || earlyEndpoints.isNotEmpty() || endpoints.isNotEmpty()
+                for (endpoint in endpoints) {
+                    val host = endpoint.address.hostAddress ?: continue
+                    if (tryEndpoint(host, endpoint.port, "mdns", confirmed = true)) return@launch
+                }
+                synchronized(this@AirModePairingManager) {
+                    if (!isCurrent()) return@launch
+                    if (rejectedCurrentEndpoint) {
+                        markPairingRequired(null, "AIR current wireless endpoint rejected authorization")
+                    } else {
+                        val failure = if (foundEndpoint) AirPairingFailure.ADB_CONNECTION_FAILED else AirPairingFailure.ADB_ENDPOINT_NOT_FOUND
+                        _failure.value = failure
+                        _state.value = PairingState.IDLE
+                        logPairingEvent("AIR connect discovery ended: failure=$failure")
+                        runCatching { notificationController.showConnectionFailure(failure) }
+                        scheduleReconnectIfPaired(CONNECT_RETRY_DELAY_MS)
+                    }
+                }
+            } finally {
+                synchronized(this@AirModePairingManager) {
+                    if (generation == connectAttemptGeneration.get()) {
+                        connectDiscovery?.stop()
+                        connectDiscovery = null
+                    }
+                }
             }
-            connectDiscovery?.stop()
-            connectDiscovery = null
-            _failure.value = AirPairingFailure.ADB_ENDPOINT_NOT_FOUND
-            logPairingEvent("ADB connect discovery timed out without a usable endpoint")
-            runCatching { notificationController.showConnectionFailure(AirPairingFailure.ADB_ENDPOINT_NOT_FOUND) }
-            _state.value = PairingState.IDLE
-            scheduleReconnectIfPaired(CONNECT_RETRY_DELAY_MS)
         }
     }
 
@@ -1093,20 +1244,12 @@ class AirModePairingManager @Inject constructor(
         }
     }
 
+    @Synchronized
     fun disconnect() {
-        pairingAttemptGeneration.incrementAndGet()
-        pairingDiscoveryGeneration.incrementAndGet()
         automaticReconnectSuspended = true
-        discoveryTimeoutJob?.cancel()
-        discoveryTimeoutJob = null
+        clearPairingAttempt()
+        stopEarlyConnectDiscovery()
         stopConnectAttempt()
-        queuedPairCode = null
-        pairingTimeoutJob?.cancel()
-        pairingTimeoutJob = null
-        pairingDiscoveryRefreshJob?.cancel()
-        pairingDiscoveryRefreshJob = null
-        pairingDiscovery?.stop()
-        pairingDiscovery = null
         markShellDown("AIR bridge disconnected", scheduleReconnect = false)
         notificationController.cancel()
     }
@@ -1125,14 +1268,10 @@ class AirModePairingManager @Inject constructor(
         _failure.value = null
     }
 
-    fun startRequiredPairing(): Boolean {
+    @Synchronized
+    fun startRequiredPairing(input: PairingInput = PairingInput.NOTIFICATION): Boolean {
         if (!isPairingRequired) return false
-        val notificationAvailability = notificationController.availability()
-        if (notificationAvailability != AirPairingNotificationAvailability.AVAILABLE) {
-            _failure.value = pairingNotificationFailure(notificationAvailability)
-            return false
-        }
         disconnect()
-        return startDiscovery()
+        return startDiscovery(input)
     }
 }

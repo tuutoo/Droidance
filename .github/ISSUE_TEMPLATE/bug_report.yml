@@ -16,6 +16,20 @@ body:
       label: Device, Android version and execution mode
     validations:
       required: true
+  - type: dropdown
+    id: connection_method
+    attributes:
+      label: Connection method
+      options:
+        - Wireless debugging
+        - Shizuku
+        - Root
+        - Not connected or not sure
+  - type: input
+    id: shizuku_details
+    attributes:
+      label: Shizuku details (if applicable)
+      description: Include the Shizuku version, how it was started, and the service and authorization status shown in Droidance.
   - type: textarea
     id: reproduction
     attributes:

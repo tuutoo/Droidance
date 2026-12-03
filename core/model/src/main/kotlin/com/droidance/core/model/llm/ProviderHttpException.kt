@@ -126,13 +126,23 @@ class ProviderHttpException(
             val error = root["error"] as? JsonObject
             val parameter = ((error?.get("param") ?: root["param"]) as? kotlinx.serialization.json.JsonPrimitive)
                 ?.contentOrNull.orEmpty().lowercase()
-            if (parameter.isNotBlank()) return parameter == "reasoning_effort" || parameter == "reasoning" || parameter.startsWith("reasoning.")
+            if (parameter.isNotBlank()) return parameter == "reasoning_effort" || parameter == "reasoning" ||
+                parameter.startsWith("reasoning.") || parameter == "thinking" || parameter.startsWith("thinking.") ||
+                parameter == "enable_thinking" || parameter == "thinking_config" ||
+                parameter == "thinking_level" || parameter == "thinking_budget"
+            val message = ((error?.get("message") ?: root["message"]) as? kotlinx.serialization.json.JsonPrimitive)
+                ?.contentOrNull.orEmpty().lowercase()
             code in setOf("unsupported_reasoning_effort", "reasoning_effort_not_supported") ||
-                (code in setOf("unsupported_parameter", "unsupported_value", "invalid_parameter", "invalidparameter", "invalid_request_error") &&
-                    ((error?.get("message") ?: root["message"]) as? kotlinx.serialization.json.JsonPrimitive)
-                        ?.contentOrNull.orEmpty().lowercase().let {
-                            it.contains("reasoning_effort") || it.contains("reasoning.effort") || it.contains("'reasoning'") || it.contains("\"reasoning\"")
-                        })
+                ((code == null || code in setOf("unsupported_parameter", "unsupported_value", "invalid_parameter", "invalidparameter", "invalid_request_error", "invalid_argument", "400", "1210")) &&
+                    message.let {
+                        it.contains("reasoning_effort") || it.contains("reasoning.effort") ||
+                            it.contains("'reasoning'") || it.contains("\"reasoning\"") ||
+                            it.contains("enable_thinking") || it.contains("'thinking'") || it.contains("\"thinking\"") ||
+                            it.contains("thinking.type") || it.contains("thinking_level") ||
+                            it.contains("thinking_budget") || it.contains("thinkingconfig") ||
+                            it.contains("thinking_config") || it.contains("budget_tokens") ||
+                            it.contains("extended thinking")
+                    })
         }.getOrDefault(false)
 
         private fun isImageDetailRejected(body: String): Boolean = runCatching {
@@ -184,7 +194,9 @@ class ProviderHttpException(
         )
         private val PREVIOUS_RESPONSE_CODES = setOf(
             "previous_response_not_found",
-            "previousresponsenotfound"
+            "previousresponsenotfound",
+            "previous_interaction_not_found",
+            "interaction_not_found"
         )
         private val MODEL_UNAVAILABLE_CODES = setOf(
             "model_not_found",

@@ -25,6 +25,7 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.conscrypt.android)
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
 

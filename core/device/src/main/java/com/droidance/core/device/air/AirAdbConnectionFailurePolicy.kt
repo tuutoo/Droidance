@@ -4,7 +4,7 @@
 package com.droidance.core.device.air
 
 import java.io.IOException
-import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLException
 
 class AirAdbAuthorizationException(
     message: String,
@@ -24,7 +24,7 @@ object AirAdbConnectionFailurePolicy {
         generateSequence(error as Throwable?) { it.cause }
             .any { it is AirAdbAuthorizationException }
 
-    fun isExplicitTlsAuthorizationRejection(error: SSLHandshakeException): Boolean {
+    fun isExplicitTlsAuthorizationRejection(error: SSLException): Boolean {
         val detail = error.message.orEmpty().lowercase()
         return detail.contains("fatal alert") && tlsAuthorizationAlerts.any(detail::contains)
     }

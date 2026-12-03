@@ -34,9 +34,11 @@
     <string name="settings_air_adb_health_check_failed">The wireless ADB bridge health check failed. Try again shortly.</string>
     <string name="settings_air_adb_health_response_missing">The wireless ADB bridge did not return a valid response. Try again shortly.</string>
     <string name="settings_air_adb_identity_check_failed">Could not verify the wireless ADB shell identity. Try again shortly.</string>
-    <string name="settings_air_adb_identity_response_missing">The wireless ADB shell identity response was invalid. Try again shortly.</string>
+    <string name="settings_air_adb_wrong_identity">The ADB port does not run as Android shell. Check the debugging connection or choose Root.</string>
     <string name="settings_air_adb_connection_failed">The wireless ADB connection failed. Make sure Wireless debugging is still on.</string>
     <string name="settings_air_adb_endpoint_not_found">No wireless ADB endpoint was found. Make sure Wireless debugging is on.</string>
+    <string name="runtime_network_channel_lost_title">Network debugging disconnected</string>
+    <string name="runtime_network_channel_lost_text">Check the ADB port on this device, then reconnect in Droidance.</string>
     <string name="runtime_air_channel_lost_title">Standard control channel disconnected</string>
     <string name="runtime_air_channel_lost_text">Open Droidance to check the connection, and enable Wi-Fi and wireless debugging. Pair again if authorization has expired.</string>
     <string name="runtime_root_channel_lost_title">Root control channel disconnected</string>
@@ -46,4 +48,6 @@
     <string name="settings_air_debug_port_invalid">Enter a port from 1 to 65535.</string>
     <string name="runtime_shizuku_channel_lost_title">Shizuku control channel disconnected</string>
     <string name="runtime_shizuku_channel_lost_text">Open Droidance to check Shizuku service and authorization, then reconnect the device.</string>
+    <string name="settings_air_notification_connecting_text">Pairing completed. Connecting to Wireless debugging…</string>
+    <string name="settings_air_adb_key_unavailable">Could not read the local ADB key. Try pairing again.</string>
 </resources>

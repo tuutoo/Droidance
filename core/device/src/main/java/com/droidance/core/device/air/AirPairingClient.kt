@@ -1,13 +1,17 @@
-// SPDX-FileCopyrightText: 2026 YBBLab
+// SPDX-FileCopyrightText: 2026 ybblab
 // SPDX-License-Identifier: Apache-2.0
 
 package com.droidance.core.device.air
 
 import android.net.ssl.SSLSockets
+import android.os.Build
 import moe.shizuku.manager.adb.PairingContext
+import org.conscrypt.Conscrypt
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -15,14 +19,14 @@ import javax.net.ssl.SSLSocket
 
 /**
  * Implements the ADB wireless pairing protocol:
- * TLS handshake → TLS keying material export → SPAKE2+ exchange → PeerInfo exchange
+ * TLS handshake → TLS keying material export → SPAKE2 exchange → PeerInfo exchange
  */
-class AirPairingClient(
+internal class AirPairingClient(
     private val host: String,
     private val port: Int,
     private val pairCode: String,
     private val adbKey: AirAdbKey
-) {
+) : Closeable {
 
     companion object {
         private const val SPAKE2_MSG: Byte = 0
@@ -33,35 +37,51 @@ class AirPairingClient(
         private const val ADB_RSA_PUB_KEY: Byte = 0
         private const val KEYING_MATERIAL_LABEL = "adb-label\u0000"
         private const val KEYING_MATERIAL_LENGTH = 64
+        private const val CONNECT_TIMEOUT_MS = 3_000
+        private const val READ_TIMEOUT_MS = 8_000
+        // The platform export API starts at Android 12. Keep this provider private to Android 11 pairing.
+        private val android11Provider by lazy { Conscrypt.newProvider() }
     }
 
     private lateinit var inputStream: DataInputStream
     private lateinit var outputStream: DataOutputStream
-    private var socket: Socket? = null
+    private val socket = Socket()
     private var pairingContext: PairingContext? = null
 
-    fun pair(): Boolean {
-        return try {
-            setupTlsConnection()
-            doExchangeMsgs() && doExchangePeerInfo()
-        } finally {
-            pairingContext?.destroy()
-            runCatching { if (::inputStream.isInitialized) inputStream.close() }
-            runCatching { if (::outputStream.isInitialized) outputStream.close() }
-            runCatching { socket?.close() }
+    override fun close() = socket.close()
+
+    fun pair(): Boolean = use {
+        val sslContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) adbKey.sslContext
+            else adbKey.createSslContext(android11Provider)
+        try {
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+        } catch (error: IOException) {
+            throw PairingEndpointException(error)
+        }
+        val tlsSocket = try {
+            sslContext.socketFactory.createSocket(socket, host, port, true) as SSLSocket
+        } catch (error: IOException) {
+            throw PairingEndpointException(error)
+        }
+        tlsSocket.use pairing@{ tls ->
+            try {
+                tls.soTimeout = READ_TIMEOUT_MS
+                tls.startHandshake()
+            } catch (error: IOException) {
+                throw PairingEndpointException(error)
+            }
+            try {
+                setupTlsConnection(tls)
+                if (!doExchangeMsgs()) return@pairing false
+                doExchangePeerInfo()
+            } finally {
+                pairingContext?.destroy()
+            }
         }
     }
 
-    private fun setupTlsConnection() {
-        val tcpSocket = Socket(host, port).also {
-            it.tcpNoDelay = true
-            socket = it
-        }
-
-        val sslSocket = adbKey.sslContext.socketFactory
-            .createSocket(tcpSocket, host, port, true) as SSLSocket
-        sslSocket.startHandshake()
-
+    private fun setupTlsConnection(sslSocket: SSLSocket) {
         inputStream = DataInputStream(sslSocket.inputStream)
         outputStream = DataOutputStream(sslSocket.outputStream)
 
@@ -70,7 +90,7 @@ class AirPairingClient(
         val password = codeBytes + keyingMaterial
 
         pairingContext = PairingContext.create(password)
-            ?: throw IllegalStateException("Failed to create SPAKE2+ PairingContext")
+            ?: throw IllegalStateException("Failed to create SPAKE2 PairingContext")
     }
 
     private fun doExchangeMsgs(): Boolean {
@@ -125,11 +145,13 @@ class AirPairingClient(
 
     @Throws(IOException::class)
     private fun exportKeyingMaterial(socket: SSLSocket): ByteArray {
-        return SSLSockets.exportKeyingMaterial(
-            socket,
-            KEYING_MATERIAL_LABEL,
-            null,
-            KEYING_MATERIAL_LENGTH
-        ) ?: throw IOException("SSLSockets.exportKeyingMaterial returned null")
+        val material = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            SSLSockets.exportKeyingMaterial(socket, KEYING_MATERIAL_LABEL, null, KEYING_MATERIAL_LENGTH)
+        } else {
+            Conscrypt.exportKeyingMaterial(socket, KEYING_MATERIAL_LABEL, null, KEYING_MATERIAL_LENGTH)
+        }
+        return material ?: throw IOException("TLS keying material unavailable")
     }
 }
+
+internal class PairingEndpointException(cause: IOException) : IOException("Pairing endpoint unavailable", cause)

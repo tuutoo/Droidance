@@ -37,7 +37,7 @@ data class ProviderPreset(
 }
 
 @Serializable
-enum class ProviderAddressLabel { API, CODING_PLAN, AGENT_PLAN, TOKEN_PLAN, KIMI_CODE }
+enum class ProviderAddressLabel { API, NATIVE_API, CODING_PLAN, AGENT_PLAN, TOKEN_PLAN, KIMI_CODE }
 
 /**
  * Default, then custom, enabled preset and disabled preset entries; an entry is custom when its

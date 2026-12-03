@@ -114,12 +114,54 @@ public final class VirtualSpaceSidecarMain {
             // 持续重发 binder 广播：防 app receiver 第一次未就绪而丢失 binder，
             // 让 app 在轮询窗口内总能收到一个存活的 binder。
             startRebroadcast(service, sidecarContext, targetPackage, packageIdentity);
-            Looper.loop();
+            runMainLooper();
         } catch (Throwable t) {
             reportFailure(t.getClass().getSimpleName() + ": " + safeMessage(t), t);
-            // Exit code 0 tells the supervisor to stop; a crash on the main looper must restart.
+            // Exit code 0 tells the supervisor to stop; other main-looper failures still restart.
             System.exit(RESTARTABLE_FAILURE_EXIT_CODE);
         }
+    }
+
+    private static void runMainLooper() {
+        int pid = Process.myPid();
+        boolean loggedObserverRejection = false;
+        while (true) {
+            try {
+                Looper.loop();
+                return;
+            } catch (SecurityException error) {
+                if (!isUntrackedObserverCallback(error, pid)) throw error;
+                if (!loggedObserverRejection) {
+                    writeLog("WARN platform observer registration rejected for the shell process", error);
+                    loggedObserverRejection = true;
+                }
+            }
+        }
+    }
+
+    /** Match a framework dispatch whose observer registration was rejected for this app_process PID. */
+    static boolean isUntrackedObserverCallback(SecurityException error, int pid) {
+        if (!("Failed to find PID " + pid).equals(error.getMessage())) return false;
+
+        boolean observerRegistration = false;
+        boolean handlerDispatch = false;
+        for (StackTraceElement frame : error.getStackTrace()) {
+            String owner = frame.getClassName();
+            String method = frame.getMethodName();
+            // Leave failures in Droidance callbacks to the supervisor. The sidecar entrypoint
+            // itself is below Looper.loop() on the stack, outside the dispatched callback.
+            if (owner.startsWith("com.droidance.")) return false;
+            if (owner.equals("android.os.Looper") && method.equals("loop")) {
+                return observerRegistration && handlerDispatch;
+            }
+            if (owner.equals("android.content.IContentService$Stub$Proxy") && method.equals("registerContentObserver")) {
+                observerRegistration = true;
+            }
+            if (owner.equals("android.os.Handler") && method.equals("dispatchMessage")) {
+                handlerDispatch = true;
+            }
+        }
+        return false;
     }
 
     /**

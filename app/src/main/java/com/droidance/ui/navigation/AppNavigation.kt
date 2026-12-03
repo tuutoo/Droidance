@@ -71,6 +71,8 @@ object SubRoutes {
     const val AGENTS = "settings/agents"
     const val SETTINGS_DEVICE_CAPABILITIES = "settings/device-capabilities"
     const val AIR_PAIRING = "device/air-pairing"
+    const val AIR_PAIRING_OPTIONS = "device/air-pairing/options"
+    const val AIR_PAIRING_CODE = "device/air-pairing/code"
     const val DEVICE_CONNECTION = "device/connection"
     const val SETTINGS_PERMISSIONS = "settings/permissions"
     const val SETTINGS_THEME = "settings/theme"
@@ -172,7 +174,7 @@ fun AppNavigation(
     val currentRoute = navBackStackEntry?.destination?.route ?: ""
     val isChatRoute = currentRoute.startsWith("home/chat") || currentRoute.startsWith("home/new-chat")
     val showConnectionFeedback = onboardingFinished &&
-        currentRoute != SubRoutes.AIR_PAIRING && currentRoute != SubRoutes.DEVICE_CONNECTION && lifecycle == Lifecycle.State.RESUMED
+        !currentRoute.startsWith(SubRoutes.AIR_PAIRING) && currentRoute != SubRoutes.DEVICE_CONNECTION && lifecycle == Lifecycle.State.RESUMED
     LaunchedEffect(connectionViewModel, context, showConnectionFeedback) {
         connectionViewModel.events.collect { message ->
             // Pairing has its own status; do not replay old recovery messages after leaving it.
@@ -368,7 +370,22 @@ fun AppNavigation(
                 )
             }
             composable(SubRoutes.AIR_PAIRING) {
-                AirPairingScreen(onBack = { navController.popBackStack() })
+                AirPairingScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenPairingOptions = { navController.navigate(SubRoutes.AIR_PAIRING_OPTIONS) }
+                )
+            }
+            composable(SubRoutes.AIR_PAIRING_OPTIONS) {
+                PairingOptionsScreen(
+                    onBack = { navController.popBackStack() },
+                    onEnterCode = { navController.navigate(SubRoutes.AIR_PAIRING_CODE) }
+                )
+            }
+            composable(SubRoutes.AIR_PAIRING_CODE) {
+                PairingCodeScreen(
+                    onBack = { navController.popBackStack() },
+                    onDone = { navController.popBackStack(SubRoutes.AIR_PAIRING, inclusive = false) }
+                )
             }
             composable(SubRoutes.SETTINGS_PERMISSIONS) {
                 SettingsPermissionsScreen(onBack = { navController.popBackStack() })

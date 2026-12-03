@@ -48,6 +48,8 @@ interface ModelClient {
     fun canSendVisionMessages(): Boolean
     /** Explicit reasoning efforts the current provider model accepts; empty when only its defaults apply. */
     fun explicitReasoningEfforts(): Set<com.droidance.core.model.llm.models.ReasoningEffort>
+    /** True only when the active provider model explicitly supports a built-in computer tool. */
+    fun supportsNativeComputerTool(): Boolean = false
     fun beginTurn()
     fun endTurn()
 }

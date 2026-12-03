@@ -128,6 +128,9 @@ class LLMRouter(
             override fun canSendVisionMessages(): Boolean =
                 withActiveSession { this@LLMRouter.canSendVisionMessages() }
 
+            override fun supportsNativeComputerTool(): Boolean =
+                withActiveSession { this@LLMRouter.supportsNativeComputerTool() }
+
             override fun currentContextWindowTokens(): Int =
                 withActiveSession { this@LLMRouter.currentContextWindowTokens() }
 
@@ -163,6 +166,13 @@ class LLMRouter(
     private var responsesTurnState = OpenAIResponsesTurnState()
     private var responsesStatefulContinuationDisabled = false
     private val unretainedResponsesScopes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private var geminiInteractionsTurnState = GeminiInteractionsTurnState()
+    private var geminiStatefulContinuationDisabled = false
+    private val unretainedGeminiScopes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Scopes whose provider rejected Gemini Interactions API and fell back to generateContent. */
+    private val geminiInteractionsRejectedScopes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Scopes whose provider rejected a native computer tool and fell back to screen_act. */
+    private val nativeComputerToolRejectedScopes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** Scopes whose provider rejected the gateway's extra Responses fields. */
     private val requestFieldsRejectedScopes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -176,6 +186,8 @@ class LLMRouter(
                 frozenTurnPlan = null
                 responsesTurnState = OpenAIResponsesTurnState()
                 responsesStatefulContinuationDisabled = false
+                geminiInteractionsTurnState = GeminiInteractionsTurnState()
+                geminiStatefulContinuationDisabled = false
             }
         }
     }
@@ -189,6 +201,8 @@ class LLMRouter(
                 frozenTurnPlan = null
                 responsesTurnState = OpenAIResponsesTurnState()
                 responsesStatefulContinuationDisabled = false
+                geminiInteractionsTurnState = GeminiInteractionsTurnState()
+                geminiStatefulContinuationDisabled = false
             }
         }
     }
@@ -203,6 +217,7 @@ class LLMRouter(
         synchronized(turnPlanLock) {
             if (turnPlanDepth > 0) {
                 responsesTurnState = OpenAIResponsesTurnState()
+                geminiInteractionsTurnState = GeminiInteractionsTurnState()
             }
         }
     }
@@ -219,10 +234,20 @@ class LLMRouter(
         }
     }
 
+    private fun disableGeminiStatefulContinuation() {
+        synchronized(turnPlanLock) {
+            geminiStatefulContinuationDisabled = true
+            geminiInteractionsTurnState = GeminiInteractionsTurnState()
+        }
+    }
+
     /** The zero-tool phase and Android phase have different immutable prefixes. */
     override fun resetResponsesSessionForAndroidActivation() {
         synchronized(turnPlanLock) {
-            if (turnPlanDepth > 0) responsesTurnState = OpenAIResponsesTurnState()
+            if (turnPlanDepth > 0) {
+                responsesTurnState = OpenAIResponsesTurnState()
+                geminiInteractionsTurnState = GeminiInteractionsTurnState()
+            }
         }
     }
 
@@ -275,6 +300,18 @@ class LLMRouter(
         }
         val config = configManager.resolveProvider() ?: return false
         return isVisionEnabled(config, configManager.getCurrentModel(config))
+    }
+
+    override fun supportsNativeComputerTool(): Boolean {
+        val frozen = synchronized(turnPlanLock) { frozenTurnPlan }
+        val config = frozen?.providerConfig ?: configManager.resolveProvider() ?: return false
+        val model = frozen?.initialModel ?: configManager.getCurrentModel(config)
+        val plan = frozen ?: ModelStreamPlan.fromProvider(config, model, false)
+        val scope = "${plan.providerId}:${plan.authScopeHash}:${plan.transportConfigHash}:$model"
+        if (scope in nativeComputerToolRejectedScopes) return false
+        if (plan.transportKind == ModelTransport.GEMINI_NATIVE && scope in geminiInteractionsRejectedScopes) return false
+        return runCatching { configManager.nativeProtocolCapability(config, model).nativeComputerTool }
+            .getOrDefault(false)
     }
 
     /** 当前操作 Provider 的上下文窗口（token），供自动压缩按 60% 阈值判断。 */
@@ -344,6 +381,9 @@ class LLMRouter(
             var lastError: Exception? = null
             var transientRetriesLeft = 1
             var responsesStatefulRetryUsed = false
+            var geminiStatefulRetryUsed = false
+            var geminiInteractionsFallbackUsed = false
+            var computerToolRetryUsed = false
             var defaultReasoningRetryUsed = false
             var requestFieldsRetryUsed = false
             val allowModelFallback = !isTurnPlanFrozen()
@@ -379,6 +419,16 @@ class LLMRouter(
                 var emittedAny = false
                 var emittedToolCall = false
                 var isolatedResponsesBase: OpenAIResponsesTurnState? = null
+                var isolatedGeminiBase: GeminiInteractionsTurnState? = null
+                val nativeCapability = runCatching { configManager.nativeProtocolCapability(config, currentModel) }
+                    .getOrDefault(NativeProtocolCapability())
+                val effectiveComputerTool = enableComputerTool && !computerToolRetryUsed &&
+                    historyScope !in nativeComputerToolRejectedScopes &&
+                    nativeCapability.nativeComputerTool
+                val useGeminiInteractions = transport == ModelTransport.GEMINI_NATIVE &&
+                    nativeCapability.geminiInteractions &&
+                    !geminiInteractionsFallbackUsed &&
+                    historyScope !in geminiInteractionsRejectedScopes
                 try {
                     currentProviderConfig = config
                     currentProviderModel = currentModel
@@ -438,15 +488,55 @@ class LLMRouter(
                                     responsesTurnState
                                 }
                             },
-                            includeComputerTool = enableComputerTool,
+                            includeComputerTool = effectiveComputerTool,
                             computerFrameSize = computerFrameSize,
                             reasoningEffort = effectiveEffort,
                             forceDefaultReasoning = useDefaultReasoning,
                             extraFields = if (historyScope in requestFieldsRejectedScopes) ProviderRequestFields.EMPTY
                                 else runCatching { configManager.responsesRequestFields(config) }.getOrDefault(ProviderRequestFields.EMPTY)
                         )
-                        else -> throw IllegalStateException(
-                            "Transport ${transport.name} is configured but has no HTTP implementation"
+                        ModelTransport.GEMINI_NATIVE -> streamGeminiNative(
+                            baseUrl = config.baseUrl,
+                            apiKey = config.apiKey,
+                            model = currentModel,
+                            messages = messages,
+                            tools = tools,
+                            systemPrompt = systemPrompt,
+                            providerName = config.name,
+                            supportsVision = supportsVision,
+                            maxOutputTokens = maxOutputTokens,
+                            requestTimeoutMs = requestTimeoutMs,
+                            requestCancellationGeneration = requestCancellationGeneration,
+                            useInteractions = useGeminiInteractions,
+                            interactionsState = synchronized(turnPlanLock) {
+                                if (isolatedContext) {
+                                    isolatedGeminiBase = geminiInteractionsTurnState
+                                    GeminiInteractionsTurnState()
+                                } else if (geminiStatefulContinuationDisabled || historyScope in unretainedGeminiScopes) {
+                                    GeminiInteractionsTurnState()
+                                } else {
+                                    geminiInteractionsTurnState
+                                }
+                            },
+                            includeComputerTool = effectiveComputerTool && useGeminiInteractions,
+                            thinkingMode = nativeCapability.geminiThinkingMode,
+                            reasoningEffort = effectiveEffort,
+                            forceDefaultReasoning = useDefaultReasoning
+                        )
+                        ModelTransport.ANTHROPIC_MESSAGES -> streamAnthropicMessages(
+                            endpointUrl = ProviderEndpoint.resolve(config.baseUrl, transport),
+                            apiKey = config.apiKey,
+                            model = currentModel,
+                            messages = messages,
+                            tools = tools,
+                            systemPrompt = systemPrompt,
+                            providerName = config.name,
+                            supportsVision = supportsVision,
+                            maxOutputTokens = maxOutputTokens,
+                            requestTimeoutMs = requestTimeoutMs,
+                            requestCancellationGeneration = requestCancellationGeneration,
+                            reasoningEffort = effectiveEffort,
+                            forceDefaultReasoning = useDefaultReasoning
                         )
                     }
                     var returnedModel: String? = null
@@ -466,6 +556,13 @@ class LLMRouter(
                         synchronized(turnPlanLock) {
                             if (responsesTurnState === isolatedResponsesBase) {
                                 responsesTurnState = OpenAIResponsesTurnState()
+                            }
+                        }
+                    }
+                    if (emittedToolCall && isolatedGeminiBase != null) {
+                        synchronized(turnPlanLock) {
+                            if (geminiInteractionsTurnState === isolatedGeminiBase) {
+                                geminiInteractionsTurnState = GeminiInteractionsTurnState()
                             }
                         }
                     }
@@ -496,6 +593,41 @@ class LLMRouter(
                         defaultReasoningRetryUsed = true
                         runCatching { configManager.recordReasoningRejected(config, currentModel) }
                         diagnostics.warning("DroidanceLLMRouter", "Reasoning configuration rejected; retrying once with model defaults")
+                        continue
+                    }
+                    if (!computerToolRetryUsed && effectiveComputerTool && isComputerToolUnsupportedError(e)) {
+                        computerToolRetryUsed = true
+                        nativeComputerToolRejectedScopes.add(historyScope)
+                        diagnostics.warning("DroidanceLLMRouter", "Native computer tool rejected; retrying once with screen_act")
+                        continue
+                    }
+                    if (
+                        transport == ModelTransport.GEMINI_NATIVE &&
+                        useGeminiInteractions &&
+                        !geminiStatefulRetryUsed &&
+                        isPreviousResponseNotFound(e)
+                    ) {
+                        geminiStatefulRetryUsed = true
+                        disableGeminiStatefulContinuation()
+                        unretainedGeminiScopes.add(historyScope)
+                        diagnostics.warning(
+                            "DroidanceLLMRouter",
+                            "Gemini previous_interaction_id was not retained; retrying stateless"
+                        )
+                        continue
+                    }
+                    if (
+                        transport == ModelTransport.GEMINI_NATIVE &&
+                        useGeminiInteractions &&
+                        !geminiInteractionsFallbackUsed &&
+                        isGeminiInteractionsUnsupportedError(e)
+                    ) {
+                        geminiInteractionsFallbackUsed = true
+                        geminiInteractionsRejectedScopes.add(historyScope)
+                        diagnostics.warning(
+                            "DroidanceLLMRouter",
+                            "Gemini Interactions API rejected request; falling back to streamGenerateContent"
+                        )
                         continue
                     }
                     if (supportsVision && isImageDetailUnsupportedError(e)) {
@@ -636,6 +768,22 @@ class LLMRouter(
     private fun isPreviousResponseNotFound(error: Exception): Boolean {
         return error.providerHttpException()?.category ==
             ProviderErrorCategory.PREVIOUS_RESPONSE_NOT_FOUND
+    }
+
+    private fun isComputerToolUnsupportedError(error: Exception): Boolean {
+        val http = error.providerHttpException() ?: return false
+        if (http.statusCode !in setOf(400, 422)) return false
+        val msg = http.message.orEmpty().lowercase()
+        return msg.contains("computer_use") || msg.contains("\"computer\"") || msg.contains("'computer'") ||
+            (msg.contains("computer") && (msg.contains("tool") || msg.contains("unsupported") || msg.contains("unknown")))
+    }
+
+    private fun isGeminiInteractionsUnsupportedError(error: Exception): Boolean {
+        val http = error.providerHttpException() ?: return false
+        if (http.statusCode == 404) return true
+        if (http.statusCode !in setOf(400, 422)) return false
+        val msg = http.message.orEmpty().lowercase()
+        return msg.contains("interaction") || msg.contains("not supported") || msg.contains("unimplemented")
     }
 
     // ====== OpenAI 兼容 HTTP 调用 ======
@@ -1011,6 +1159,323 @@ class LLMRouter(
                 scope = coroutineContext[ModelDiagnosticScope]
             ))
             if (!responseCompleted) state.abortResponse(previousPendingComputerCallId)
+            runCatching { response.close() }
+            activeCalls.remove(call)
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private fun streamGeminiNative(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        messages: List<ChatMessage>,
+        tools: List<ToolDefinition>,
+        systemPrompt: String?,
+        providerName: String,
+        supportsVision: Boolean,
+        maxOutputTokens: Int?,
+        requestTimeoutMs: Long?,
+        requestCancellationGeneration: Long?,
+        useInteractions: Boolean,
+        interactionsState: GeminiInteractionsTurnState,
+        includeComputerTool: Boolean,
+        thinkingMode: GeminiThinkingMode,
+        reasoningEffort: ReasoningEffort,
+        forceDefaultReasoning: Boolean
+    ): Flow<LLMStreamEvent> = flow {
+        val endpointUrl = if (useInteractions) {
+            ProviderEndpoint.resolveGeminiInteractions(baseUrl)
+        } else {
+            ProviderEndpoint.resolveGeminiGenerateContent(baseUrl, model)
+        }
+        val requireToolCall = coroutineContext[ToolResponseRequirement] != null
+        val requestJson = if (useInteractions) {
+            GeminiNativeProtocol.buildInteractionsRequest(
+                model = model,
+                messages = messages,
+                tools = tools,
+                systemPrompt = systemPrompt,
+                supportsVision = supportsVision,
+                maxOutputTokens = maxOutputTokens,
+                state = interactionsState,
+                includeComputerTool = includeComputerTool,
+                reasoningEffort = reasoningEffort,
+                forceDefaultReasoning = forceDefaultReasoning
+            )
+        } else {
+            GeminiNativeProtocol.buildGenerateContentRequest(
+                messages = messages,
+                tools = tools,
+                systemPrompt = systemPrompt,
+                supportsVision = supportsVision,
+                maxOutputTokens = maxOutputTokens,
+                thinkingMode = thinkingMode,
+                reasoningEffort = reasoningEffort,
+                forceDefaultReasoning = forceDefaultReasoning,
+                requireToolCall = requireToolCall
+            )
+        }
+        emit(LLMStreamEvent.RequestConfiguration(mapOf(
+            "gemini_mode" to if (useInteractions) "interactions" else "generate_content",
+            "gemini_continuation" to ("previous_interaction_id" in requestJson).toString(),
+            "gemini_computer_use" to includeComputerTool.toString()
+        )))
+        val requestBuilder = Request.Builder()
+            .url(endpointUrl)
+            .addHeader("Content-Type", "application/json")
+        if (apiKey.isNotBlank()) requestBuilder.addHeader("x-goog-api-key", apiKey.trim())
+        requestBuilder.post(requestJson.toString().toRequestBody("application/json".toMediaType()))
+
+        val redactor = TransportDiagnosticRedactor(apiKey)
+        val exchange = diagnostics.openExchange(coroutineContext[ModelDiagnosticScope], providerName, model,
+            redactor.json(requestJson).jsonObject)
+        diagnostics.requestStarted()
+        val call = streamingHttpClient.newBuilder().eventListener(ModelTransportTiming(exchange)).build()
+            .newCall(requestBuilder.withCacheSession(coroutineContext[ModelDiagnosticScope]).build())
+        val cancellationBinding = call.bindCancellation(coroutineContext)
+        requestTimeoutMs?.takeIf { it > 0L }?.let {
+            call.timeout().timeout(it, TimeUnit.MILLISECONDS)
+        }
+        if (!registerActiveCall(call, requestCancellationGeneration)) {
+            call.cancel()
+            val error = RequestCancelledBeforeRegistrationException()
+            cancellationBinding.complete()
+            exchange.finish(error)
+            throw error
+        }
+        val response = try {
+            call.execute()
+        } catch (e: Exception) {
+            cancellationBinding.complete()
+            tokenUsageRepository.recordRequest(ModelRequestUsage(
+                provider = providerName,
+                model = model,
+                scope = coroutineContext[ModelDiagnosticScope]
+            ))
+            activeCalls.remove(call)
+            exchange.finish(e)
+            coroutineContext.ensureActive()
+            if (!call.isCanceled()) logFailedExchange(e)
+            throw e
+        }
+        exchange.response(response.code, response.modelRequestId(), response.header("retry-after"))
+        var exchangeFailure: Throwable? = null
+        var completed = false
+        var latestUsage: GeminiNativeProtocol.Usage? = null
+        try {
+            if (!response.isSuccessful) {
+                val errorBody = response.body?.string() ?: "unknown error"
+                exchange.line(redactor.text(errorBody))
+                throw ProviderHttpException.fromResponse(response.code, providerName, errorBody, response.header("retry-after"), redactor = redactor)
+            }
+            val reader = BufferedReader(InputStreamReader(response.body!!.byteStream()))
+            var line: String?
+            var currentEventType: String? = null
+            var nextToolIdx = 0
+            var receivedAnyChunk = false
+            while (reader.readLine().also { line = it } != null) {
+                coroutineContext.ensureActive()
+                val currentLine = line ?: continue
+                exchange.line(redactor.text(currentLine))
+                if (currentLine.startsWith("event:")) {
+                    currentEventType = currentLine.removePrefix("event:").trim()
+                    continue
+                }
+                if (!currentLine.startsWith("data:")) continue
+                val data = currentLine.removePrefix("data:").trim()
+                if (data.isBlank()) continue
+                if (data == "[DONE]") {
+                    completed = true
+                    break
+                }
+                val json = runCatching { Json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+                receivedAnyChunk = true
+                if (useInteractions) {
+                    val eventType = json["event_type"]?.jsonPrimitive?.contentOrNull
+                        ?: json["type"]?.jsonPrimitive?.contentOrNull
+                        ?: currentEventType
+                    GeminiNativeProtocol.interactionsUsage(json)?.let { usage ->
+                        latestUsage = usage
+                    }
+                    GeminiNativeProtocol.parseInteractionsEvent(json, interactionsState, currentEventType).forEach {
+                        emit(it)
+                    }
+                    if (eventType in setOf("interaction.complete", "interaction.completed")) {
+                        completed = true
+                        val interaction = (json["interaction"] as? JsonObject) ?: json
+                        emit(LLMStreamEvent.ResponseMetadata(
+                            returnedModel = interaction["model"]?.jsonPrimitive?.contentOrNull,
+                            inputTokens = latestUsage?.inputTokens,
+                            outputTokens = latestUsage?.outputTokens,
+                            cachedInputTokens = latestUsage?.takeIf { it.cacheFieldsReported }?.cachedInputTokens,
+                            finishReason = interaction["status"]?.jsonPrimitive?.contentOrNull ?: "stop",
+                            reasoningTokens = latestUsage?.reasoningTokens
+                        ))
+                        break
+                    }
+                } else {
+                    if (json["error"] is JsonObject) {
+                        throw ProviderHttpException.fromResponse(400, providerName, data, redactor = redactor)
+                    }
+                    val parsed = GeminiNativeProtocol.parseGenerateContentChunk(json) { nextToolIdx++ }
+                    parsed.usage?.let { latestUsage = it }
+                    if (parsed.usage != null || parsed.finishReason != null || !parsed.returnedModel.isNullOrBlank()) {
+                        emit(LLMStreamEvent.ResponseMetadata(
+                            returnedModel = parsed.returnedModel,
+                            inputTokens = latestUsage?.inputTokens,
+                            outputTokens = latestUsage?.outputTokens,
+                            cachedInputTokens = latestUsage?.takeIf { it.cacheFieldsReported }?.cachedInputTokens,
+                            finishReason = parsed.finishReason,
+                            reasoningTokens = latestUsage?.reasoningTokens
+                        ))
+                    }
+                    parsed.events.forEach { emit(it) }
+                    if (parsed.finishReason != null) completed = true
+                }
+            }
+            reader.close()
+            if (useInteractions && !completed) {
+                throw GeminiStreamFormatException("Gemini Interactions stream ended before interaction.complete")
+            }
+            if (!useInteractions && !completed && !receivedAnyChunk) {
+                throw GeminiStreamFormatException("Gemini generateContent stream ended without chunks")
+            }
+        } catch (error: Throwable) {
+            exchangeFailure = error
+            coroutineContext.ensureActive()
+            if (!call.isCanceled()) logFailedExchange(error, response, redactor)
+            throw error
+        } finally {
+            cancellationBinding.complete()
+            exchange.finish(exchangeFailure)
+            val usage = latestUsage
+            usage?.let { diagnostics.recordTokenUsage(it.inputTokens, it.outputTokens) }
+            tokenUsageRepository.recordRequest(ModelRequestUsage(
+                provider = providerName,
+                model = model,
+                inputTokens = usage?.takeIf { it.inputTokensReported }?.inputTokens?.toLong(),
+                outputTokens = usage?.takeIf { it.outputTokensReported }?.outputTokens?.toLong(),
+                cachedInputTokens = usage?.takeIf { it.cacheFieldsReported }?.cachedInputTokens?.toLong(),
+                scope = coroutineContext[ModelDiagnosticScope]
+            ))
+            if (useInteractions && !completed) interactionsState.abortInteraction()
+            runCatching { response.close() }
+            activeCalls.remove(call)
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private fun streamAnthropicMessages(
+        endpointUrl: String,
+        apiKey: String,
+        model: String,
+        messages: List<ChatMessage>,
+        tools: List<ToolDefinition>,
+        systemPrompt: String?,
+        providerName: String,
+        supportsVision: Boolean,
+        maxOutputTokens: Int?,
+        requestTimeoutMs: Long?,
+        requestCancellationGeneration: Long?,
+        reasoningEffort: ReasoningEffort,
+        forceDefaultReasoning: Boolean
+    ): Flow<LLMStreamEvent> = flow {
+        val requestJson = AnthropicMessagesProtocol.buildRequest(
+            model = model,
+            messages = messages,
+            tools = tools,
+            systemPrompt = systemPrompt,
+            supportsVision = supportsVision,
+            maxOutputTokens = maxOutputTokens,
+            reasoningEffort = reasoningEffort,
+            forceDefaultReasoning = forceDefaultReasoning,
+            requireToolCall = coroutineContext[ToolResponseRequirement] != null
+        )
+        val requestBuilder = Request.Builder()
+            .url(endpointUrl)
+            .addHeader("Content-Type", "application/json")
+            .addHeader("anthropic-version", AnthropicMessagesProtocol.ANTHROPIC_VERSION)
+        if (apiKey.isNotBlank()) requestBuilder.addHeader("x-api-key", apiKey.trim())
+        requestBuilder.post(requestJson.toString().toRequestBody("application/json".toMediaType()))
+
+        val redactor = TransportDiagnosticRedactor(apiKey)
+        val exchange = diagnostics.openExchange(coroutineContext[ModelDiagnosticScope], providerName, model,
+            redactor.json(requestJson).jsonObject)
+        diagnostics.requestStarted()
+        val call = streamingHttpClient.newBuilder().eventListener(ModelTransportTiming(exchange)).build()
+            .newCall(requestBuilder.withCacheSession(coroutineContext[ModelDiagnosticScope]).build())
+        val cancellationBinding = call.bindCancellation(coroutineContext)
+        requestTimeoutMs?.takeIf { it > 0L }?.let {
+            call.timeout().timeout(it, TimeUnit.MILLISECONDS)
+        }
+        if (!registerActiveCall(call, requestCancellationGeneration)) {
+            call.cancel()
+            val error = RequestCancelledBeforeRegistrationException()
+            cancellationBinding.complete()
+            exchange.finish(error)
+            throw error
+        }
+        val response = try {
+            call.execute()
+        } catch (e: Exception) {
+            cancellationBinding.complete()
+            tokenUsageRepository.recordRequest(ModelRequestUsage(
+                provider = providerName,
+                model = model,
+                scope = coroutineContext[ModelDiagnosticScope]
+            ))
+            activeCalls.remove(call)
+            exchange.finish(e)
+            coroutineContext.ensureActive()
+            if (!call.isCanceled()) logFailedExchange(e)
+            throw e
+        }
+        exchange.response(response.code, response.modelRequestId(), response.header("retry-after"))
+        var exchangeFailure: Throwable? = null
+        val streamState = AnthropicMessagesProtocol.StreamState()
+        try {
+            if (!response.isSuccessful) {
+                val errorBody = response.body?.string() ?: "unknown error"
+                exchange.line(redactor.text(errorBody))
+                throw ProviderHttpException.fromResponse(response.code, providerName, errorBody, response.header("retry-after"), redactor = redactor)
+            }
+            val reader = BufferedReader(InputStreamReader(response.body!!.byteStream()))
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                coroutineContext.ensureActive()
+                val currentLine = line ?: continue
+                exchange.line(redactor.text(currentLine))
+                if (!currentLine.startsWith("data:")) continue
+                val data = currentLine.removePrefix("data:").trim()
+                if (data.isBlank()) continue
+                val json = runCatching { Json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+                AnthropicMessagesProtocol.parseEvent(json, streamState).forEach { emit(it) }
+                if (streamState.messageStopped) break
+            }
+            reader.close()
+            if (!streamState.messageStopped && streamState.stopReason == null) {
+                throw ChatCompletionsStreamFormatException()
+            }
+        } catch (error: Throwable) {
+            exchangeFailure = error
+            coroutineContext.ensureActive()
+            if (!call.isCanceled()) logFailedExchange(error, response, redactor)
+            throw error
+        } finally {
+            cancellationBinding.complete()
+            exchange.finish(exchangeFailure)
+            val totalInput = listOfNotNull(streamState.inputTokens, streamState.cacheReadTokens, streamState.cacheCreationTokens)
+                .takeIf { it.isNotEmpty() }?.sum()
+            if (totalInput != null || streamState.outputTokens != null) {
+                diagnostics.recordTokenUsage(totalInput ?: 0, streamState.outputTokens ?: 0)
+            }
+            tokenUsageRepository.recordRequest(ModelRequestUsage(
+                provider = providerName,
+                model = model,
+                inputTokens = totalInput?.toLong(),
+                outputTokens = streamState.outputTokens?.toLong(),
+                cachedInputTokens = streamState.cacheReadTokens?.toLong(),
+                scope = coroutineContext[ModelDiagnosticScope]
+            ))
             runCatching { response.close() }
             activeCalls.remove(call)
         }

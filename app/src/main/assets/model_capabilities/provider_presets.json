@@ -88,7 +88,47 @@
       "gemini-3.7-flash",
       "gemini-3.6-flash",
       "gemini-3.5-flash-lite",
-      "gemini-3.5-flash"
+      "gemini-3.5-flash",
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
+      "gemini-2.5-pro"
+    ]
+  },
+  {
+    "id": "gemini-native",
+    "name": "Google Gemini Native",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "apiType": "GEMINI_NATIVE",
+    "transportKind": "GEMINI_NATIVE",
+    "groupId": "gemini",
+    "addressLabel": "NATIVE_API",
+    "suggestedModels": [
+      "gemini-4-hydrogen",
+      "gemini-4-argon",
+      "gemini-3.8-flash",
+      "gemini-3.7-flash",
+      "gemini-3.6-flash",
+      "gemini-3.5-flash-lite",
+      "gemini-3.5-flash",
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
+      "gemini-2.5-pro",
+      "gemini-2.0-flash"
+    ]
+  },
+  {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "baseUrl": "https://api.anthropic.com/v1",
+    "apiType": "ANTHROPIC_MESSAGES",
+    "transportKind": "ANTHROPIC_MESSAGES",
+    "suggestedModels": [
+      "claude-sonnet-5.5",
+      "claude-haiku-5.5",
+      "claude-opus-5.5",
+      "claude-sonnet-4-5",
+      "claude-3-7-sonnet-latest",
+      "claude-3-5-sonnet-latest"
     ]
   },
   {

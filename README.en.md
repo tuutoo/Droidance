@@ -77,8 +77,10 @@ No XML hierarchy dumps and no accessibility service. Custom-drawn controls and W
 | Step | Action |
 | :---: | :--- |
 | **1** | Download and install the latest APK from [Releases](https://github.com/YbbLab/Droidance/releases/latest) |
-| **2** | Under **Connect device**, choose wireless debugging, follow the guide to enable **Developer options → Wireless debugging**, and enter the pairing code. On a rooted device, you can instead choose Root and grant access. If Shizuku is running, select Shizuku and allow authorization. **No computer is needed.** |
+| **2** | Under **Connect device**, choose Wireless debugging, Network debugging, Shizuku, or Root. Wireless debugging pairs on the phone. Network debugging can find an existing local ADB port or use a port you enter, with Android authorization when required. |
 | **3** | Add a provider endpoint, API key and model, then describe your task |
+
+If the notification is unavailable while the pairing dialog is open, select **Other pairing methods**. Enter the code beside Android Settings in split screen or a floating window, or open the keypad from the **Droidance Pairing** Quick Settings tile.
 
 That's it. Tasks run in the background, and the runtime island at the top of the screen lets you check progress, pause or take control.
 
@@ -195,6 +197,7 @@ Agent rules and policies live in Markdown configuration (`app/src/main/assets/ru
 | Permission / capability | Purpose |
 | --- | --- |
 | Wireless debugging pairing | Start the shell-identity device control process without Root |
+| Network debugging authorization (optional) | Use an existing local ADB port to start the same shell-identity device control process |
 | Root access (optional) | Start the same shell-identity device control process without wireless debugging |
 | Shizuku authorization (optional) | Start the same device control process through a running Shizuku service |
 | Calendar, contacts, SMS, call log | System capabilities the agent can use for a task after you grant them |
@@ -216,6 +219,7 @@ Runtime permissions can be revoked in system settings at any time. After wireles
 ## 📱 Compatibility and known limitations
 
 - Wireless pairing and reconnecting after a phone restart require Wi‑Fi. Some systems turn wireless debugging off after network changes, restarts or long idle periods, and it must be enabled again when needed.
+- Network debugging connects over loopback to an ADB port already open on the device. If the system closes the port on reboot, reopen it to reconnect.
 - Install Shizuku separately and start it through ADB or wireless debugging; start it again after a phone reboot. For root-started Shizuku, choose Droidance’s Root connection. A stopped Shizuku service does not interrupt tasks while the existing device channel remains available.
 - Root connection has been tested on a physical device with Android 16 and SukiSU; behavior may differ with other Root managers and devices.
 - Some vendor systems restrict background work. Allow Droidance to run in the background and turn off battery optimization for it.

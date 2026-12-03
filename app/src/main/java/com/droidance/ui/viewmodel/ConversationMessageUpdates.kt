@@ -11,6 +11,23 @@ import com.droidance.core.agent.event.ConversationEntryReadModel
 import com.droidance.ui.execution.ConversationExecutionSegment
 import com.droidance.ui.execution.conversationExecutionSegments
 
+/**
+ * Only follow-up messages waiting behind an already-started (or leading) turn belong in the
+ * composer queue strip. The first message of an idle/new conversation stays directly in the
+ * message timeline while starting, and steering is only offered when a turn is actually running.
+ */
+internal fun queuedTurnIdsForDisplay(submitted: List<ActiveConversationTask>): Set<String> {
+    if (submitted.size <= 1) return emptySet()
+    return if (submitted.any { it.started }) {
+        submitted.filterNot { it.started }.mapTo(mutableSetOf()) { it.turnId }
+    } else {
+        submitted.drop(1).mapTo(mutableSetOf()) { it.turnId }
+    }
+}
+
+internal fun canSteerQueuedTurn(submitted: List<ActiveConversationTask>): Boolean =
+    submitted.any { it.started }
+
 /** A completion or late callback only updates its exact segment. */
 internal fun List<UIMessage>.replaceAssistantInPlace(updated: UIMessage): List<UIMessage> {
     val index = indexOfFirst { !it.isUser && it.messageId == updated.messageId && it.turnId == updated.turnId }

@@ -9,6 +9,7 @@ import com.droidance.core.device.agent.device.DeviceConnectionMethod
 @StringRes
 internal fun connectionMethodLabel(method: DeviceConnectionMethod): Int = when (method) {
     DeviceConnectionMethod.WIRELESS -> R.string.connection_method_wireless
+    DeviceConnectionMethod.NETWORK -> R.string.connection_method_network
     DeviceConnectionMethod.ROOT -> R.string.connection_method_root
     DeviceConnectionMethod.SHIZUKU -> R.string.connection_method_shizuku
 }

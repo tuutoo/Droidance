@@ -281,7 +281,12 @@ fun ProviderEditScreen(
                         expanded = expanded,
                         onDismissRequest = { expanded = false }
                     ) {
-                        listOf(ModelTransport.GENERIC_CHAT_COMPLETIONS, ModelTransport.OPENAI_RESPONSES).forEach { transport ->
+                        listOf(
+                            ModelTransport.GENERIC_CHAT_COMPLETIONS,
+                            ModelTransport.OPENAI_RESPONSES,
+                            ModelTransport.GEMINI_NATIVE,
+                            ModelTransport.ANTHROPIC_MESSAGES
+                        ).forEach { transport ->
                             DropdownMenuItem(
                                 text = { Text(stringResource(transport.protocolLabelRes())) },
                                 onClick = { viewModel.selectProtocol(transport); expanded = false }
@@ -391,6 +396,8 @@ fun ProviderEditScreen(
 private fun ModelTransport.protocolLabelRes(): Int = when (this) {
     ModelTransport.GENERIC_CHAT_COMPLETIONS -> R.string.provider_protocol_chat_completions
     ModelTransport.OPENAI_RESPONSES -> R.string.provider_protocol_responses
+    ModelTransport.GEMINI_NATIVE -> R.string.provider_protocol_gemini_native
+    ModelTransport.ANTHROPIC_MESSAGES -> R.string.provider_protocol_anthropic_messages
 }
 
 @androidx.annotation.StringRes
@@ -533,6 +540,7 @@ private fun ProviderAddressMenu(
 @Composable
 private fun addressLabel(endpoint: ProviderPreset, groupName: String): String = when (endpoint.addressLabel) {
     ProviderAddressLabel.API -> stringResource(R.string.provider_address_api, groupName)
+    ProviderAddressLabel.NATIVE_API -> stringResource(R.string.provider_address_native_api)
     ProviderAddressLabel.CODING_PLAN -> stringResource(R.string.provider_address_coding_plan)
     ProviderAddressLabel.AGENT_PLAN -> stringResource(R.string.provider_address_agent_plan)
     ProviderAddressLabel.TOKEN_PLAN -> stringResource(R.string.provider_address_token_plan)

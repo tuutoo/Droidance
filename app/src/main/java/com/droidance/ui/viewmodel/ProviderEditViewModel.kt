@@ -258,7 +258,7 @@ class ProviderEditViewModel @Inject constructor(
         _modelCatalog.update { it.copy(loading = true, error = null) }
         discoveryJob = viewModelScope.launch {
             if (delayMillis > 0) delay(delayMillis)
-            val result = discovery.fetch(state.baseUrl, state.apiKey)
+            val result = discovery.fetch(state.baseUrl, state.apiKey, state.transportKind)
             if (generation != sourceGeneration) return@launch
             val models = withContext(Dispatchers.Default) {
                 (result as? ModelDiscoveryResult.Success)?.body?.let(ProviderModelList::parse)
@@ -403,6 +403,8 @@ data class ProviderEditUiState(
             apiType = when (transport) {
                 ModelTransport.OPENAI_RESPONSES -> ApiType.OPENAI_RESPONSES
                 ModelTransport.GENERIC_CHAT_COMPLETIONS -> ApiType.OPENAI_COMPATIBLE
+                ModelTransport.GEMINI_NATIVE -> ApiType.GEMINI_NATIVE
+                ModelTransport.ANTHROPIC_MESSAGES -> ApiType.ANTHROPIC_MESSAGES
             }
         )
 

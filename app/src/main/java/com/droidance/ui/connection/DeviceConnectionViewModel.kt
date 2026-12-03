@@ -68,6 +68,10 @@ internal class DeviceConnectionViewModel @Inject constructor(
                     return@runCatching if (bridge.isResidentBinderAlive()) DeviceConnectionStatus.READY
                     else DeviceConnectionStatus.ROOT_UNAVAILABLE
                 }
+                if (root.currentMethod == DeviceConnectionMethod.NETWORK) {
+                    return@runCatching if (bridge.isResidentBinderAlive()) DeviceConnectionStatus.READY
+                    else DeviceConnectionStatus.NETWORK_UNAVAILABLE
+                }
                 val shell = air.shellHealthSnapshot()
                 DeviceConnectionSnapshot(
                     transportAvailable = device.adbBridgeAvailable || device.virtualSpaceBridgeAvailable || shell.ready,

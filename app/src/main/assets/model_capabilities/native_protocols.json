@@ -1,0 +1,38 @@
+{
+  "verified_on": "2026-12-02",
+  "note": "Data-driven native protocol capabilities. General models keep Droidance's batched screen_act contract so visit/collect/drag and adaptive reasoning hints remain available; only dedicated computer-use models enable built-in computer tools.",
+  "openai_computer_use": [
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "ids": [
+        "computer-use-preview"
+      ]
+    }
+  ],
+  "gemini_interactions": [
+    {
+      "prefixes": [
+        "gemini-3.",
+        "gemini-4-"
+      ]
+    }
+  ],
+  "gemini_computer_use": [],
+  "gemini_thinking_level": [
+    {
+      "prefixes": [
+        "gemini-3.",
+        "gemini-4-"
+      ]
+    }
+  ],
+  "gemini_thinking_budget": [
+    {
+      "prefixes": [
+        "gemini-2.5-"
+      ]
+    }
+  ]
+}

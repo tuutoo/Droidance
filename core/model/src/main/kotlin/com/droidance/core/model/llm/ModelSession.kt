@@ -40,6 +40,7 @@ interface ModelSession : AutoCloseable {
     fun wasCancellationRequestedSince(generation: Long): Boolean
     fun reportImageSendRejected(reason: String)
     fun canSendVisionMessages(): Boolean
+    fun supportsNativeComputerTool(): Boolean = false
     fun currentContextWindowTokens(): Int
 
     override fun close()

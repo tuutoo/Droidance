@@ -55,8 +55,8 @@ android {
         targetSdk = 35
         resourceConfigurations += listOf("en", "zh")
         buildConfigField("String", "UPDATE_REPOSITORY", "\"$updateRepository\"")
-        versionCode = 18
-        versionName = "0.3.2"
+        versionCode = 20
+        versionName = "0.4.1"
 
         testInstrumentationRunner = providers.gradleProperty("droidanceTestRunner")
             .getOrElse("androidx.test.runner.AndroidJUnitRunner")
@@ -105,6 +105,8 @@ android {
         jniLibs {
             // 16 KB 页大小设备兼容性：.so 文件以未压缩方式内嵌，确保页对齐生效
             useLegacyPackaging = false
+            // x86 has no libadb pairing binary. Keep the same supported ABI set.
+            excludes += "lib/x86/libconscrypt_jni.so"
         }
         resources {
             // Retain each dependency's original license and notice when paths collide.

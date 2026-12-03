@@ -116,6 +116,7 @@ internal fun HomeScreen(
     val composerPreferences by viewModel.composerPreferences.collectAsStateWithLifecycle()
     val activeTurnIds by viewModel.activeTurnIds.collectAsStateWithLifecycle()
     val queuedTurnIds by viewModel.queuedTurnIds.collectAsStateWithLifecycle()
+    val canSteerQueued by viewModel.canSteerQueued.collectAsStateWithLifecycle()
     val currentAction by viewModel.currentAction.collectAsStateWithLifecycle()
     val isPaused by viewModel.isPaused.collectAsStateWithLifecycle()
     val userInteraction by viewModel.userInteraction.collectAsStateWithLifecycle()
@@ -456,6 +457,7 @@ internal fun HomeScreen(
                     isProcessing = isProcessing,
                     isEnabled = threadProjectionFailure == null,
                     queuedMessages = messages.filter { it.isUser && it.turnId in queuedTurnIds },
+                    canSteerQueued = canSteerQueued,
                     onDeleteQueuedMessage = viewModel::deleteQueuedMessage,
                     onSteerQueuedMessage = viewModel::steerQueuedMessage,
                     onSendMessage = { text, mode, selected ->

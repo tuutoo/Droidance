@@ -955,7 +955,7 @@ class ToolExecutor @Inject constructor(
                 this@ToolExecutor.captureLocalObservation(preferLastFrame = !forceFresh, forceFresh = forceFresh)
             },
             captureSettledObservation = {
-                observationSession.captureSettledObservation()
+                observationSession.captureTextInputObservation()
             },
             stagePostActionObservation = { observationSession.stageReusablePostActionFrame(it) },
             verifyTextDelivery = ::verifyTextDelivery,

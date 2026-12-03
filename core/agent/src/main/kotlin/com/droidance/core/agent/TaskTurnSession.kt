@@ -137,7 +137,7 @@ internal class TaskTurnSession(
     init { messages.add(ChatMessage(role = Role.USER, content = stepPrompt)) }
 
     val harnessPolicy = ruleConfigManager.harnessPolicy()
-    val reasoningControl = ReasoningControl(services.reasoningControlPolicy())
+    val reasoningControl = ReasoningControl(services.effectiveReasoningControlPolicy())
     val operatorTooling = buildOperatorTooling(
         mode,
         executionStrategy?.spaceSelection?.effectiveSpace,

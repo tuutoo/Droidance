@@ -38,6 +38,9 @@ Choose a materially different grounded method for the remaining requirement, or 
 ## action_capture_policy
 {"initialWaitMs":350,"timeoutMs":800,"intervalMs":120,"stableSamples":3,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":2500,"lateChangeProbeMs":600,"newViewChangedFraction":0.3,"quietViewChangedFraction":0.01,"minStableMs":240}
 
+## text_input_capture_policy
+{"initialWaitMs":100,"timeoutMs":500,"intervalMs":80,"stableSamples":2,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":800,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":80}
+
 ## collection_capture_policy
 {"initialWaitMs":350,"timeoutMs":2000,"intervalMs":120,"stableSamples":3,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":1500,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":240}
 

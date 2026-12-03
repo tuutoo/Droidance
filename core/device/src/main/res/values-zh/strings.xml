@@ -34,9 +34,11 @@
     <string name="settings_air_adb_health_check_failed">无线 ADB 通道健康检查失败，请稍后重试。</string>
     <string name="settings_air_adb_health_response_missing">无线 ADB 通道没有返回有效响应，请稍后重试。</string>
     <string name="settings_air_adb_identity_check_failed">无法验证无线调试通道身份，请稍后重试。</string>
-    <string name="settings_air_adb_identity_response_missing">无线调试通道身份响应无效，请稍后重试。</string>
+    <string name="settings_air_adb_wrong_identity">该 ADB 端口未以 Android shell 身份运行。请检查调试连接，或选择 Root。</string>
     <string name="settings_air_adb_connection_failed">无线 ADB 连接失败，请确认无线调试仍已开启。</string>
     <string name="settings_air_adb_endpoint_not_found">未找到可连接的无线 ADB 端口，请确认无线调试已开启。</string>
+    <string name="runtime_network_channel_lost_title">网络调试已断开</string>
+    <string name="runtime_network_channel_lost_text">请检查本机 ADB 端口，然后在 Droidance 中重新连接。</string>
     <string name="runtime_air_channel_lost_title">普通模式控制通道已断开</string>
     <string name="runtime_air_channel_lost_text">请打开 Droidance 检查连接，并开启 Wi-Fi 和无线调试；若配对授权已失效，请重新配对。</string>
     <string name="runtime_root_channel_lost_title">Root 控制通道已断开</string>
@@ -46,4 +48,6 @@
     <string name="settings_air_debug_port_invalid">请输入 1 到 65535 之间的端口。</string>
     <string name="runtime_shizuku_channel_lost_title">Shizuku 控制通道已断开</string>
     <string name="runtime_shizuku_channel_lost_text">请打开 Droidance，检查 Shizuku 服务和授权后重新连接设备。</string>
+    <string name="settings_air_notification_connecting_text">配对完成，正在连接无线调试…</string>
+    <string name="settings_air_adb_key_unavailable">无法读取本机 ADB 密钥，请重新配对。</string>
 </resources>

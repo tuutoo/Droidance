@@ -198,6 +198,9 @@ class HomeViewModel @Inject constructor(
     private val _queuedTurnIds = MutableStateFlow<Set<String>>(emptySet())
     val queuedTurnIds: StateFlow<Set<String>> = _queuedTurnIds
 
+    private val _canSteerQueued = MutableStateFlow(false)
+    val canSteerQueued: StateFlow<Boolean> = _canSteerQueued
+
     /** 是否有前台任务正在运行（显示发光边框） */
     private val _isTaskRunning = MutableStateFlow(false)
     val isTaskRunning: StateFlow<Boolean> = _isTaskRunning
@@ -367,7 +370,8 @@ class HomeViewModel @Inject constructor(
             }.collect { (state, currentId, submitted) ->
                 val mine = currentId == conversationId
                 _activeTurnIds.value = submitted.mapTo(mutableSetOf()) { it.turnId }
-                _queuedTurnIds.value = submitted.filterNot { it.started }.mapTo(mutableSetOf()) { it.turnId }
+                _queuedTurnIds.value = queuedTurnIdsForDisplay(submitted)
+                _canSteerQueued.value = canSteerQueuedTurn(submitted)
                 _isProcessing.value = submitted.isNotEmpty() || (mine && state != AgentState.IDLE)
                 _isTaskRunning.value = mine && (
                     state == AgentState.EXECUTING_TOOL ||

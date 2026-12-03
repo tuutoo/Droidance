@@ -17,13 +17,39 @@ data class ReasoningControlPolicy(
     val adaptiveEfforts: List<ReasoningEffort>,
     val minimumDecisionsBetweenChanges: Int,
     /** Lowest agent-mode effort for isolated review, recovery and repair rounds. */
-    val focusedRoundMinimumEffort: ReasoningEffort? = null
+    val focusedRoundMinimumEffort: ReasoningEffort? = null,
+    /** Optional automatic downshift after the first planning decision unless the model overrides it. */
+    val subsequentDefaultEffort: ReasoningEffort? = null
 ) {
     fun validate() {
         require(adaptiveEfforts.isNotEmpty() && adaptiveEfforts.distinct() == adaptiveEfforts)
         require(ReasoningEffort.DEFAULT !in adaptiveEfforts && initialEffort in adaptiveEfforts)
         require(minimumDecisionsBetweenChanges >= 1)
         require(focusedRoundMinimumEffort == null || focusedRoundMinimumEffort in adaptiveEfforts)
+        require(subsequentDefaultEffort == null || subsequentDefaultEffort in adaptiveEfforts)
+    }
+
+    /** Restrict adaptive levels to those explicitly accepted by the active model. */
+    fun effectiveFor(supported: Set<ReasoningEffort>): ReasoningControlPolicy {
+        if (supported.isEmpty()) return this
+        val filtered = adaptiveEfforts.filter { it in supported }
+        if (filtered.isEmpty()) return this
+        val effectiveInitial = if (initialEffort in filtered) initialEffort
+        else filtered.minBy { kotlin.math.abs(it.ordinal - initialEffort.ordinal) }
+        val effectiveFocused = focusedRoundMinimumEffort?.let { floor ->
+            if (floor in filtered) floor
+            else filtered.firstOrNull { it.ordinal >= floor.ordinal } ?: filtered.last()
+        }
+        val effectiveSubsequent = subsequentDefaultEffort?.let { target ->
+            if (target in filtered) target
+            else filtered.minBy { it.ordinal }
+        }
+        return copy(
+            initialEffort = effectiveInitial,
+            adaptiveEfforts = filtered,
+            focusedRoundMinimumEffort = effectiveFocused,
+            subsequentDefaultEffort = effectiveSubsequent
+        )
     }
 }
 
@@ -90,16 +116,25 @@ class ReasoningControl(private val policy: ReasoningControlPolicy) {
     fun propose(suggestion: ReasoningEffortProtocol.Result): Decision {
         val next = decisions + 1
         val candidate = suggestion.suggestion
+        val autoDownshift = fixedEffort == null && candidate == null && decisions == 0 &&
+            policy.subsequentDefaultEffort != null && policy.subsequentDefaultEffort != effort &&
+            next - lastChange >= policy.minimumDecisionsBetweenChanges
         val status = when {
             fixedEffort != null -> "fixed_preference"
+            autoDownshift -> "auto_downshifted"
             candidate == null -> suggestion.status
             candidate !in policy.adaptiveEfforts -> "outside_policy"
             candidate == effort -> "unchanged"
             next - lastChange < policy.minimumDecisionsBetweenChanges -> "held_by_change_interval"
             else -> "accepted"
         }
-        return Decision(if (status == "accepted") checkNotNull(candidate) else effort, next,
-            if (status == "accepted") next else lastChange, status)
+        val nextEffort = when (status) {
+            "accepted" -> checkNotNull(candidate)
+            "auto_downshifted" -> checkNotNull(policy.subsequentDefaultEffort)
+            else -> effort
+        }
+        val changed = status == "accepted" || status == "auto_downshifted"
+        return Decision(nextEffort, next, if (changed) next else lastChange, status)
     }
 
     /** Restored only from committed runtime metadata, independently of context compaction. */

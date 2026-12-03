@@ -40,10 +40,9 @@ data class ProviderConfig(
             ApiType.OPENAI_COMPATIBLE -> configured.takeIf {
                 it == ModelTransport.GENERIC_CHAT_COMPLETIONS
             }
-            ApiType.CUSTOM -> configured.takeIf {
-                it == ModelTransport.OPENAI_RESPONSES ||
-                    it == ModelTransport.GENERIC_CHAT_COMPLETIONS
-            }
+            ApiType.GEMINI_NATIVE -> configured.takeIf { it == ModelTransport.GEMINI_NATIVE }
+            ApiType.ANTHROPIC_MESSAGES -> configured.takeIf { it == ModelTransport.ANTHROPIC_MESSAGES }
+            ApiType.CUSTOM -> configured
         }
     }
 
@@ -60,6 +59,8 @@ data class ProviderConfig(
 enum class ApiType {
     OPENAI_RESPONSES,
     OPENAI_COMPATIBLE,
+    GEMINI_NATIVE,
+    ANTHROPIC_MESSAGES,
     CUSTOM
 }
 

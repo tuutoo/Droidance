@@ -318,6 +318,12 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun airPairingDiagnostic(): String = airModePairingManager.pairingDiagnostic()
+
+    fun useOtherAirPairingMethod() {
+        pendingAirPairingStart = null
+    }
+
     fun openWirelessDebuggingSettings() {
         airModePairingManager.refreshPairingNotificationIfAwaiting()
         systemSettingsNavigator.openWirelessDebuggingSettings()

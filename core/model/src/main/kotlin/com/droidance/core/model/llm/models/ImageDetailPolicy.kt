@@ -30,10 +30,10 @@ data class ImageDetailCapabilitySnapshot(
 
 object ImageDetailNegotiation {
     val fallbackOrder = listOf(
-        ImageDetailOption.ORIGINAL,
         ImageDetailOption.HIGH,
         ImageDetailOption.AUTO,
         ImageDetailOption.SERVICE_DEFAULT,
+        ImageDetailOption.ORIGINAL,
         ImageDetailOption.LOW
     )
 

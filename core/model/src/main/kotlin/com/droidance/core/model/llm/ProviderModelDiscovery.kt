@@ -33,15 +33,30 @@ class ProviderModelDiscovery(httpClient: OkHttpClient) {
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .build()
 
-    suspend fun fetch(baseUrl: String, apiKey: String): ModelDiscoveryResult {
+    suspend fun fetch(
+        baseUrl: String,
+        apiKey: String,
+        transport: com.droidance.core.model.llm.session.ModelTransport? = null
+    ): ModelDiscoveryResult {
         val request = runCatching {
             val root = ProviderEndpoint.apiRoot(baseUrl).toHttpUrlOrNull()
                 ?: return ModelDiscoveryResult.Unavailable
             if (root.username.isNotEmpty() || root.password.isNotEmpty() ||
                 root.query != null || root.fragment != null) return ModelDiscoveryResult.Unavailable
-            Request.Builder().url(root.newBuilder().addPathSegment("models").build())
-                .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer ${apiKey.trim()}") }
-                .get().build()
+            val builder = Request.Builder().url(root.newBuilder().addPathSegment("models").build())
+            val key = apiKey.trim()
+            if (key.isNotBlank()) {
+                when (transport) {
+                    com.droidance.core.model.llm.session.ModelTransport.GEMINI_NATIVE ->
+                        builder.header("x-goog-api-key", key)
+                    com.droidance.core.model.llm.session.ModelTransport.ANTHROPIC_MESSAGES -> {
+                        builder.header("x-api-key", key)
+                        builder.header("anthropic-version", AnthropicMessagesProtocol.ANTHROPIC_VERSION)
+                    }
+                    else -> builder.header("Authorization", "Bearer $key")
+                }
+            }
+            builder.get().build()
         }.getOrNull() ?: return ModelDiscoveryResult.Unavailable
 
         return suspendCancellableCoroutine { continuation ->
@@ -89,7 +104,7 @@ object ProviderModelList {
                 is JsonPrimitive -> entry
                 else -> null
             } as? JsonPrimitive
-            val id = value?.takeIf { it.isString }?.content?.trim()
+            val id = value?.takeIf { it.isString }?.content?.trim()?.removePrefix("models/")
                 ?.takeIf { it.isNotEmpty() && it.length <= 512 && it.none(Char::isISOControl) }
                 ?: return@mapNotNull null
             Candidate(id, (entry as? JsonObject)?.let(::creationTime))

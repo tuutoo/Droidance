@@ -1,0 +1,3 @@
+<resources>
+    <bool name="air_pairing_tile_supported">false</bool>
+</resources>

@@ -55,6 +55,8 @@ class AirModeNotificationController @Inject constructor(
     }
 
     @Volatile private var pairingNotificationActive = false
+    @Volatile private var inputSession: String? = null
+    @Volatile private var mayRestoreInputSession = true
 
     private val notificationManager = NotificationManagerCompat.from(context)
     private val localizedContext get() = ContextCompat.getContextForLanguage(context)
@@ -80,8 +82,15 @@ class AirModeNotificationController @Inject constructor(
         }
     }
 
-    /** Android retains the live input notification across app process recreation. */
-    fun currentPairingSession(): String? = runCatching {
+    // System UI may remove RemoteInput actions before the submitted broadcast reaches us.
+    fun currentPairingSession(): String? = inputSession ?: if (mayRestoreInputSession) restoredInputSession() else null
+
+    private fun clearInputSession() {
+        mayRestoreInputSession = false
+        inputSession = null
+    }
+
+    private fun restoredInputSession(): String? = runCatching {
         val notification = notificationManager.activeNotifications
             .firstOrNull { it.id == NOTIFICATION_ID && it.tag == null }?.notification
             ?: return@runCatching null
@@ -110,7 +119,7 @@ class AirModeNotificationController @Inject constructor(
         if (channel == null) {
             return AirPairingNotificationAvailability.POST_FAILED
         }
-        if (channel.importance < NotificationManager.IMPORTANCE_HIGH) {
+        if (channel.importance == NotificationManager.IMPORTANCE_NONE) {
             return AirPairingNotificationAvailability.CHANNEL_DISABLED
         }
         return AirPairingNotificationAvailability.AVAILABLE
@@ -164,10 +173,11 @@ class AirModeNotificationController @Inject constructor(
             .addAction(pairingCodeAction(session))
             .build()
 
-        // Clear the silent/previous input before alerting so heads-up presentation triggers reliably.
-        if (alert || failure != null) notificationManager.cancel(NOTIFICATION_ID)
+        // Updating in place preserves a reply box the user has already opened.
         return post(if (alert) "pairing_request" else "pairing_input_ready", notification).fold(
             onSuccess = {
+                inputSession = session
+                mayRestoreInputSession = false
                 PairingNotificationPostResult(
                     posted = true,
                     availability = AirPairingNotificationAvailability.AVAILABLE
@@ -201,7 +211,13 @@ class AirModeNotificationController @Inject constructor(
     }
 
     private fun post(kind: String, notification: android.app.Notification): Result<Unit> =
-        runCatching { notificationManager.notify(NOTIFICATION_ID, notification) }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                throw SecurityException("Notification permission unavailable")
+            }
+            notificationManager.notify(NOTIFICATION_ID, notification)
+        }
             .onSuccess {
                 logPairingEvent(
                     "AIR pairing notification sent: kind=$kind notifications_enabled=${notificationManager.areNotificationsEnabled()}"
@@ -220,6 +236,7 @@ class AirModeNotificationController @Inject constructor(
     }
 
     fun showPairingSubmitted() {
+        clearInputSession()
         pairingNotificationActive = true
         showStatus(
             R.string.settings_air_notification_submitted_title,
@@ -230,6 +247,7 @@ class AirModeNotificationController @Inject constructor(
     }
 
     fun showPairingWaitingForService() {
+        clearInputSession()
         pairingNotificationActive = true
         showStatus(
             R.string.settings_air_notification_submitted_title,
@@ -239,7 +257,17 @@ class AirModeNotificationController @Inject constructor(
         )
     }
 
+    fun showPairingConnecting() {
+        if (!pairingNotificationActive) return
+        showStatus(
+            R.string.settings_air_notification_succeeded_title, R.string.settings_air_notification_connecting_text,
+            ongoing = false, indeterminate = true
+        )
+    }
+
     fun showPairingSucceeded() {
+        if (!pairingNotificationActive) return
+        clearInputSession()
         pairingNotificationActive = false
         showStatus(
             R.string.settings_air_notification_succeeded_title,
@@ -249,34 +277,10 @@ class AirModeNotificationController @Inject constructor(
         )
     }
 
-    fun showInvalidPairingCode() {
-        showPairingFailure(AirPairingFailure.INVALID_PAIRING_CODE, allowRetry = true)
-    }
-
-    fun showPairingUnavailable() {
-        showPairingFailure(AirPairingFailure.PAIRING_REQUEST_UNAVAILABLE)
-    }
-
-    fun showPairingFailure(failure: AirPairingFailure, allowRetry: Boolean = false) {
-        if (allowRetry) {
-            // A RemoteInput submission changes the notification's system state. Replace it
-            // with a fresh ongoing input notification, rather than updating the submitted one.
-            showPairingRequest(failure)
-            return
-        }
-        pairingNotificationActive = false
-        ensureChannel()
-        val notification = builder(
-            R.string.settings_air_notification_failed_title,
-            failure.messageRes()
-        ).setAutoCancel(true)
-            .setOngoing(false)
-            .setProgress(0, 0, false)
-        post("pairing_failure", notification.build())
-    }
-
     fun showConnectionFailure(failure: AirPairingFailure) {
         if (!pairingNotificationActive) return
+        clearInputSession()
+        pairingNotificationActive = false
         showStatus(
             R.string.settings_air_notification_connection_failed_title,
             failure.messageRes(),
@@ -285,6 +289,8 @@ class AirModeNotificationController @Inject constructor(
     }
 
     fun showPairingRequired() {
+        clearInputSession()
+        pairingNotificationActive = false
         ensureChannel()
         val settingsIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -315,11 +321,13 @@ class AirModeNotificationController @Inject constructor(
                 com.droidance.core.device.agent.device.DeviceConnectionMethod.ROOT -> R.string.runtime_root_channel_lost_title
                 com.droidance.core.device.agent.device.DeviceConnectionMethod.SHIZUKU -> R.string.runtime_shizuku_channel_lost_title
                 com.droidance.core.device.agent.device.DeviceConnectionMethod.WIRELESS -> R.string.runtime_air_channel_lost_title
+                com.droidance.core.device.agent.device.DeviceConnectionMethod.NETWORK -> R.string.runtime_network_channel_lost_title
             },
             when (method) {
                 com.droidance.core.device.agent.device.DeviceConnectionMethod.ROOT -> R.string.runtime_root_channel_lost_text
                 com.droidance.core.device.agent.device.DeviceConnectionMethod.SHIZUKU -> R.string.runtime_shizuku_channel_lost_text
                 com.droidance.core.device.agent.device.DeviceConnectionMethod.WIRELESS -> R.string.runtime_air_channel_lost_text
+                com.droidance.core.device.agent.device.DeviceConnectionMethod.NETWORK -> R.string.runtime_network_channel_lost_text
             }
         ).setAutoCancel(true)
             .setContentIntent(PendingIntent.getActivity(
@@ -333,6 +341,7 @@ class AirModeNotificationController @Inject constructor(
     }
 
     fun cancel() {
+        clearInputSession()
         pairingNotificationActive = false
         notificationManager.cancel(NOTIFICATION_ID)
         logPairingEvent("AIR pairing notification canceled: id=$NOTIFICATION_ID")

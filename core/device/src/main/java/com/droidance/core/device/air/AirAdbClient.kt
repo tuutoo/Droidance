@@ -9,19 +9,22 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicInteger
-import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 
 class AirAdbClient(
     private val host: String,
     private val port: Int,
     private val adbKey: AirAdbKey,
-    private val allowUserAuthorization: Boolean = false
+    private val allowUserAuthorization: Boolean = false,
+    private val classicOnly: Boolean = false,
+    private val requireTls: Boolean = false
 ) : Closeable {
-    private var socket: Socket? = null
+    private val socket = Socket()
     private var tlsSocket: SSLSocket? = null
     private lateinit var inputStream: DataInputStream
     private lateinit var outputStream: DataOutputStream
@@ -34,24 +37,25 @@ class AirAdbClient(
 
     fun connect() {
         if (connected) return
-        val tcpSocket = Socket().also {
+        val tcpSocket = socket.also {
             it.tcpNoDelay = true
-            it.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            it.connect(InetSocketAddress(host, port), if (classicOnly) 750 else CONNECT_TIMEOUT_MS)
             // 关键修复：给 socket 设读超时。半开连接(对端 wifi 掉线/睡眠且未发 RST)下，
             // readFully 没有读超时会一直阻塞到 OS 级 TCP 超时(数分钟)——这是后台任务
             // "执行得非常慢、基本不成功"的真凶(一次截图/注入卡死 6 分钟直到 wall 超时)。
             // 设了 soTimeout 后任何卡死的读会在秒级抛 SocketTimeoutException，上层据此
             // markShellDown + 重连，循环不再被一次读永久挂死。
-            it.soTimeout = READ_TIMEOUT_MS
-            socket = it
+            it.soTimeout = if (classicOnly) 1_500 else READ_TIMEOUT_MS
         }
         inputStream = DataInputStream(tcpSocket.inputStream)
         outputStream = DataOutputStream(tcpSocket.outputStream)
 
         writeMessage(A_CNXN, A_VERSION, A_MAXDATA, "host::".adbPayload())
         var message = readMessage()
+        check(!requireTls || message.command == A_STLS) { "Expected a Wireless debugging TLS port" }
         when (message.command) {
             A_STLS -> {
+                check(!classicOnly) { "Expected a classic ADB listener" }
                 writeMessage(A_STLS, A_VERSION, 0, null)
                 val sslSocket = adbKey.sslContext.socketFactory
                     .createSocket(tcpSocket, host, port, true) as SSLSocket
@@ -59,7 +63,10 @@ class AirAdbClient(
                 sslSocket.soTimeout = READ_TIMEOUT_MS
                 try {
                     sslSocket.startHandshake()
-                } catch (error: SSLHandshakeException) {
+                    inputStream = DataInputStream(sslSocket.inputStream)
+                    outputStream = DataOutputStream(sslSocket.outputStream)
+                    message = readMessage()
+                } catch (error: SSLException) {
                     if (AirAdbConnectionFailurePolicy.isExplicitTlsAuthorizationRejection(error)) {
                         throw AirAdbAuthorizationException(
                             "Wireless debugging rejected the paired ADB certificate",
@@ -68,9 +75,6 @@ class AirAdbClient(
                     }
                     throw error
                 }
-                inputStream = DataInputStream(sslSocket.inputStream)
-                outputStream = DataOutputStream(sslSocket.outputStream)
-                message = readMessage()
             }
             A_AUTH -> {
                 message = authenticate(message)
@@ -82,6 +86,7 @@ class AirAdbClient(
             }
             throw IllegalStateException("ADB connection failed: command=${message.command}")
         }
+        tcpSocket.soTimeout = READ_TIMEOUT_MS
         connected = true
     }
 
@@ -155,8 +160,14 @@ class AirAdbClient(
         var message = readMessage()
         if (message.command == A_AUTH && allowUserAuthorization) {
             // A TLS-paired key may still need one explicit approval for the classic TCP transport.
+            if (classicOnly) socket.soTimeout = USER_AUTHORIZATION_TIMEOUT_MS
             writeMessage(A_AUTH, ADB_AUTH_RSAPUBLICKEY, 0, adbKey.publicKeyBytes)
-            message = readMessage()
+            message = try {
+                readMessage()
+            } catch (error: SocketTimeoutException) {
+                if (!classicOnly) throw error
+                throw AirAdbAuthorizationException("ADB is awaiting user authorization", error)
+            }
         }
         if (message.command == A_AUTH) {
             throw AirAdbAuthorizationException("ADB rejected the key or is awaiting user authorization")
@@ -205,12 +216,8 @@ class AirAdbClient(
 
     override fun close() {
         connected = false
-        runCatching { if (::inputStream.isInitialized) inputStream.close() }
-        runCatching { if (::outputStream.isInitialized) outputStream.close() }
+        runCatching { socket.close() }
         runCatching { tlsSocket?.close() }
-        runCatching { socket?.close() }
-        tlsSocket = null
-        socket = null
     }
 
     private data class AdbMessage(
@@ -239,6 +246,7 @@ class AirAdbClient(
         // 10s 足以覆盖任何合法读，又能把半死连接的卡死收敛到秒级而非数分钟。
         // 截图/注入等热路径另有更紧的 wrapper 超时(8s/15s)，此值是覆盖全部读路径的兜底地板。
         const val READ_TIMEOUT_MS = 10_000
+        const val USER_AUTHORIZATION_TIMEOUT_MS = 30_000
 
         fun String.adbPayload(): ByteArray = toByteArray(Charsets.UTF_8) + 0.toByte()
 

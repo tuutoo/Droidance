@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -83,13 +84,22 @@ class SystemSettingsNavigator @Inject constructor(
         context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
-    fun openWirelessDebuggingSettings() {
+    fun openWirelessDebuggingSettings(adjacent: Boolean = false) {
+        if (Settings.Global.getInt(context.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 1) == 0) {
+            if (startActivitySafely(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))) {
+                val localized = ContextCompat.getContextForLanguage(context)
+                Toast.makeText(localized, R.string.air_pairing_enable_developer_first, Toast.LENGTH_LONG).show()
+                return
+            }
+        }
         // 先尝试直达「无线调试」详情页（开关 + 使用配对码配对设备）；AOSP 原生不开放
         // SubSettings 给第三方，部分厂商 ROM 开放，失败时一律回退开发者选项页。
         val deepLink = wirelessDebuggingDeepLinkIntent()
-        if (deepLink != null && startActivitySafely(deepLink)) return
+        if (!adjacent && deepLink != null && startActivitySafely(deepLink)) return
         context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (adjacent) addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
+            putExtra(":settings:fragment_args_key", "toggle_adb_wireless")
         })
     }
 

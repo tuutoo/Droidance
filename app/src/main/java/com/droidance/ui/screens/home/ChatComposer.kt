@@ -160,6 +160,7 @@ internal fun ChatInputBar(
     isProcessing: Boolean,
     isEnabled: Boolean = true,
     queuedMessages: List<UIMessage> = emptyList(),
+    canSteerQueued: Boolean = false,
     onDeleteQueuedMessage: (String) -> Unit = {},
     onSteerQueuedMessage: (String) -> Unit = {},
     onDraftChanged: (Boolean) -> Unit = {},
@@ -384,17 +385,19 @@ internal fun ChatInputBar(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f).padding(vertical = 10.dp))
-                            TextButton(onClick = { onSteerQueuedMessage(turnId) }, enabled = isEnabled,
-                                modifier = Modifier.height(ComposerIconButtonSize),
-                                contentPadding = PaddingValues(horizontal = 8.dp),
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.onSurface
-                                )) {
-                                Icon(DroidanceIcons.Steer, stringResource(R.string.composer_steer_queued),
-                                    modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(stringResource(R.string.composer_steer_queued_label),
-                                    style = MaterialTheme.typography.labelMedium)
+                            if (canSteerQueued) {
+                                TextButton(onClick = { onSteerQueuedMessage(turnId) }, enabled = isEnabled,
+                                    modifier = Modifier.height(ComposerIconButtonSize),
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    colors = ButtonDefaults.textButtonColors(
+                                        contentColor = MaterialTheme.colorScheme.onSurface
+                                    )) {
+                                    Icon(DroidanceIcons.Steer, stringResource(R.string.composer_steer_queued),
+                                        modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(stringResource(R.string.composer_steer_queued_label),
+                                        style = MaterialTheme.typography.labelMedium)
+                                }
                             }
                             IconButton(onClick = { onDeleteQueuedMessage(turnId) }, enabled = isEnabled,
                                 modifier = Modifier.size(ComposerIconButtonSize)) {

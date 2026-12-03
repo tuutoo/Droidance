@@ -30,6 +30,7 @@ object ModelTransportModule {
         httpClient: OkHttpClient,
         configuration: ProviderConfigManager,
         reasoning: com.droidance.settings.ReasoningCapabilityRepository,
+        nativeProtocol: com.droidance.settings.NativeProtocolCapabilityRepository,
         requestFields: com.droidance.settings.ProviderRequestFieldsRepository,
         usageRepository: TokenUsageRepository,
         latency: TaskLatencyTracker,
@@ -38,6 +39,7 @@ object ModelTransportModule {
         httpClient,
         object : TransportConfiguration {
             override fun reasoningCapability(config: ProviderConfig, model: String) = reasoning.capability(config, model)
+            override fun nativeProtocolCapability(config: ProviderConfig, model: String) = nativeProtocol.capability(config, model)
             override fun recordReasoningRejected(config: ProviderConfig, model: String) = reasoning.recordRejected(config, model)
             override fun responsesRequestFields(config: ProviderConfig) = requestFields.responses(config)
             override fun resolveProvider() = configuration.resolveProvider()

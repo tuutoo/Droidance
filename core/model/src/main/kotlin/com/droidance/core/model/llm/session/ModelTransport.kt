@@ -10,5 +10,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 enum class ModelTransport {
     OPENAI_RESPONSES,
-    GENERIC_CHAT_COMPLETIONS
+    GENERIC_CHAT_COMPLETIONS,
+    GEMINI_NATIVE,
+    ANTHROPIC_MESSAGES
 }

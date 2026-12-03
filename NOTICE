@@ -72,6 +72,16 @@ Third-Party Software Attributions
    - Full license is bundled under assets/licenses/lobe-icons-MIT-1.93.0.txt.
    - Brand names and logos remain trademarks of their respective owners.
 
+11. Jiumi
+   - Copyright 2026 ybblab
+   - License: Apache License 2.0; local network ADB and wireless pairing flows are adapted from Jiumi.
+
+12. Conscrypt for Android 2.10.0
+   - Source: https://github.com/google/conscrypt/tree/2.10.0
+   - Copyright 2016 The Android Open Source Project and the Conscrypt contributors.
+   - License: Apache License 2.0; used for Android 11 pairing key export.
+   - BoringSSL, Apache Harmony and Netty notices are bundled under assets/licenses/conscrypt/.
+
 This notice is an attribution summary, not a complete transitive dependency
 license inventory. Current dependencies are declared in the Gradle build files;
 native source and binary identities are recorded under third_party/libadb/.

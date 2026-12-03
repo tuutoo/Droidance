@@ -17,6 +17,7 @@ internal enum class DeviceConnectionStatus(
     PAIRING(DeviceConnectionAction.PAIR),
     UNPAIRED(DeviceConnectionAction.PAIR, true),
     ROOT_UNAVAILABLE(DeviceConnectionAction.PAIR, true),
+    NETWORK_UNAVAILABLE(DeviceConnectionAction.PAIR, true),
     SHIZUKU_NOT_INSTALLED(DeviceConnectionAction.SHIZUKU_DOWNLOAD, true),
     SHIZUKU_STOPPED(DeviceConnectionAction.SHIZUKU_MANAGER, true),
     SHIZUKU_AUTH_REQUIRED(DeviceConnectionAction.PAIR, true),

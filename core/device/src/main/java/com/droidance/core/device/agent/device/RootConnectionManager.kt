@@ -12,7 +12,7 @@ import javax.inject.Singleton
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-enum class DeviceConnectionMethod { WIRELESS, ROOT, SHIZUKU }
+enum class DeviceConnectionMethod { WIRELESS, NETWORK, SHIZUKU, ROOT }
 
 /** Persists the chosen bootstrap transport. Device execution still uses the shell sidecar. */
 @Singleton

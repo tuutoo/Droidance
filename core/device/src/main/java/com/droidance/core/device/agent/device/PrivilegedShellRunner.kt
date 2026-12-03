@@ -8,6 +8,7 @@ import com.droidance.core.agent.device.*
 import com.droidance.core.device.agent.device.*
 
 import com.droidance.core.device.air.AirModePairingManager
+import com.droidance.core.device.air.NetworkAdb
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -20,7 +21,8 @@ enum class ShellIdentity {
 class PrivilegedShellRunner @Inject constructor(
     private val airModePairingManager: AirModePairingManager,
     private val root: RootConnectionManager,
-    private val shizuku: ShizukuConnectionManager
+    private val shizuku: ShizukuConnectionManager,
+    private val networkAdb: NetworkAdb
 ) {
     fun isAvailable(identity: ShellIdentity = ShellIdentity.SHELL): Boolean =
         if (RuntimeProcessRole.isOwner) true else
@@ -30,6 +32,7 @@ class PrivilegedShellRunner @Inject constructor(
                 DeviceConnectionMethod.ROOT -> root.useRoot
                 DeviceConnectionMethod.SHIZUKU -> shizuku.refresh().ready
                 DeviceConnectionMethod.WIRELESS -> isAdbShellReady()
+                DeviceConnectionMethod.NETWORK -> networkAdb.isReady
             }
         }
 
@@ -38,9 +41,12 @@ class PrivilegedShellRunner @Inject constructor(
             DeviceConnectionMethod.ROOT -> root.shell(command, timeoutMs)
             DeviceConnectionMethod.SHIZUKU -> shizuku.shell(command, timeoutMs)
             DeviceConnectionMethod.WIRELESS -> airModePairingManager.shell(command, timeoutMs, service)
+            DeviceConnectionMethod.NETWORK -> networkAdb.shell(command, timeoutMs, service)
         }
 
-    fun isFailure(output: String): Boolean = output.startsWith("[AIR_") || output.startsWith("[ROOT_") || output.startsWith("[SHIZUKU_")
+    fun isFailure(output: String): Boolean =
+        output.startsWith("[AIR_") || output.startsWith("[ROOT_") ||
+            output.startsWith("[SHIZUKU_") || output.startsWith("[NETWORK_ADB_")
 
     fun currentAdbShellUid(): Int? {
         if (RuntimeProcessRole.isOwner) return ADB_SHELL_UID
@@ -59,8 +65,9 @@ class PrivilegedShellRunner @Inject constructor(
         RuntimeProcessRole.isOwner || (airModePairingManager.isConnected && isAdbShellUid())
 
     fun describeShellUnavailable(): String {
-        if (root.currentMethod == DeviceConnectionMethod.ROOT) return "Root authorization or shell is unavailable"
+        if (root.effectiveMethod == DeviceConnectionMethod.ROOT) return "Root authorization or shell is unavailable"
         if (root.effectiveMethod == DeviceConnectionMethod.SHIZUKU) return "Shizuku authorization or shell is unavailable"
+        if (root.effectiveMethod == DeviceConnectionMethod.NETWORK) return "The local network ADB shell is unavailable"
         val uid = currentAdbShellUid()
         return when {
             !airModePairingManager.isConnected ->

@@ -219,9 +219,9 @@ tool_safety:
 
 vision_frame:
   # Model representation only; immutable native originals remain available for crop/source reads.
-  max_long_edge: 1600
+  max_long_edge: 1280
   max_pixels: 5000000
-  jpeg_quality: 78
+  jpeg_quality: 72
 virtual_space:
   render_wait_timeout_ms: 3000
   render_wait_poll_ms: 120

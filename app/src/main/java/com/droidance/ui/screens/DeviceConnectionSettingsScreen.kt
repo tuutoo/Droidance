@@ -3,10 +3,10 @@
 
 package com.droidance.ui.screens
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -14,9 +14,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -27,7 +27,9 @@ import com.droidance.R
 import com.droidance.core.device.agent.device.DeviceConnectionMethod
 import com.droidance.ui.theme.AppShapes
 import com.droidance.ui.viewmodel.DeviceConnectionSettingsViewModel
+import com.droidance.ui.connection.ConnectionChoiceCard
 import com.droidance.ui.connection.connectionMethodLabel
+import com.droidance.ui.icons.DroidanceIcons
 
 @Composable
 fun DeviceConnectionSettingsScreen(
@@ -46,6 +48,8 @@ fun DeviceConnectionSettingsScreen(
     }
     val activeName = stringResource(connectionMethodLabel(state.active))
     val selectedConnected = state.selected == state.active && state.connected
+    val networkSelected = state.selected == DeviceConnectionMethod.NETWORK
+    val canEdit = !state.busy && !state.taskRunning
     SubScreenScaffold(
         title = stringResource(R.string.air_pairing_title),
         onBack = onBack,
@@ -57,16 +61,22 @@ fun DeviceConnectionSettingsScreen(
                             DeviceConnectionMethod.ROOT -> viewModel.connectRoot()
                             DeviceConnectionMethod.SHIZUKU -> viewModel.connectShizuku()
                             DeviceConnectionMethod.WIRELESS -> viewModel.connectWireless(onOpenWireless)
+                            DeviceConnectionMethod.NETWORK -> viewModel.connectNetwork()
                         }
                     },
-                    enabled = !state.busy && !state.taskRunning &&
-                        !(selectedConnected && state.selected != DeviceConnectionMethod.WIRELESS),
+                    enabled = canEdit && (!selectedConnected ||
+                        state.selected == DeviceConnectionMethod.WIRELESS || networkSelected),
                     shape = AppShapes.Card,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp).heightIn(min = 48.dp)
                 ) {
                     Text(stringResource(when {
                         state.busy -> R.string.connection_connecting
                         state.taskRunning -> R.string.connection_task_running
+                        networkSelected -> when {
+                            state.networkAuthorizationPort != null -> R.string.connection_network_authorize
+                            state.networkPortInput.isNotEmpty() -> R.string.connection_network_connect
+                            else -> R.string.connection_network_find
+                        }
                         selectedConnected && state.selected != DeviceConnectionMethod.WIRELESS -> R.string.settings_air_state_connected
                         selectedConnected -> R.string.connection_manage_wireless
                         state.selected == DeviceConnectionMethod.ROOT -> R.string.connection_connect_root
@@ -94,32 +104,51 @@ fun DeviceConnectionSettingsScreen(
                 )
             }
             SettingsSectionHeader(stringResource(R.string.connection_method_title))
-            SettingsCardGroup {
-                ConnectionMethodRow(
-                    title = stringResource(R.string.connection_method_wireless),
-                    description = stringResource(R.string.connection_method_wireless_desc),
-                    selected = state.selected == DeviceConnectionMethod.WIRELESS,
-                    active = state.active == DeviceConnectionMethod.WIRELESS && state.connected,
-                    enabled = !state.busy && !state.taskRunning,
-                    onClick = { viewModel.select(DeviceConnectionMethod.WIRELESS) }
-                )
-                SettingsInsetDivider(startIndent = 52.dp)
-                ConnectionMethodRow(
-                    title = stringResource(R.string.connection_method_root),
-                    description = stringResource(R.string.connection_method_root_desc),
-                    selected = state.selected == DeviceConnectionMethod.ROOT,
-                    active = state.active == DeviceConnectionMethod.ROOT && state.connected,
-                    enabled = !state.busy && !state.taskRunning,
-                    onClick = { viewModel.select(DeviceConnectionMethod.ROOT) }
-                )
-                SettingsInsetDivider(startIndent = 52.dp)
-                ConnectionMethodRow(
-                    title = stringResource(R.string.connection_method_shizuku),
-                    description = stringResource(R.string.connection_method_shizuku_desc),
-                    selected = state.selected == DeviceConnectionMethod.SHIZUKU,
-                    active = state.active == DeviceConnectionMethod.SHIZUKU && state.connected,
-                    enabled = !state.busy && !state.taskRunning,
-                    onClick = { viewModel.select(DeviceConnectionMethod.SHIZUKU) }
+            Column(Modifier.padding(horizontal = 16.dp).selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                DeviceConnectionMethod.entries.forEach { method ->
+                    ConnectionChoiceCard(
+                        title = stringResource(connectionMethodLabel(method)),
+                        description = stringResource(when (method) {
+                            DeviceConnectionMethod.WIRELESS -> R.string.connection_method_wireless_desc
+                            DeviceConnectionMethod.NETWORK -> R.string.connection_method_network_desc
+                            DeviceConnectionMethod.SHIZUKU -> R.string.connection_method_shizuku_desc
+                            DeviceConnectionMethod.ROOT -> R.string.connection_method_root_desc
+                        }),
+                        icon = when (method) {
+                            DeviceConnectionMethod.WIRELESS -> DroidanceIcons.Wifi
+                            DeviceConnectionMethod.NETWORK -> DroidanceIcons.Network
+                            DeviceConnectionMethod.SHIZUKU -> DroidanceIcons.Smartphone
+                            DeviceConnectionMethod.ROOT -> DroidanceIcons.Shield
+                        },
+                        selected = state.selected == method,
+                        activeLabel = if (state.active == method && state.connected) {
+                            stringResource(R.string.connection_method_in_use)
+                        } else null,
+                        enabled = canEdit,
+                        onClick = { viewModel.select(method) }
+                    )
+                }
+            }
+            if (networkSelected) {
+                OutlinedTextField(
+                    value = state.networkPortInput,
+                    onValueChange = viewModel::editNetworkPort,
+                    label = { Text(stringResource(R.string.connection_network_port)) },
+                    placeholder = { Text(stringResource(R.string.connection_network_automatic)) },
+                    supportingText = {
+                        val authorizationPort = state.networkAuthorizationPort
+                        val savedPort = state.savedNetworkPort
+                        when {
+                            authorizationPort != null ->
+                                Text(stringResource(R.string.connection_network_authorization_required, authorizationPort))
+                            savedPort != null -> Text(stringResource(R.string.connection_network_saved_port, savedPort))
+                        }
+                    },
+                    enabled = canEdit,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
                 )
             }
             if (state.selected == DeviceConnectionMethod.SHIZUKU) {
@@ -173,23 +202,5 @@ private fun ShizukuStatusRow(label: Int, value: Int) {
         Text(stringResource(label), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         Text(stringResource(value), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun ConnectionMethodRow(title: String, description: String, selected: Boolean, active: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp).heightIn(min = 56.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        RadioButton(selected = selected, onClick = null, enabled = enabled)
-        Spacer(Modifier.width(8.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        if (active) Text(stringResource(R.string.connection_method_in_use), style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.primary)
     }
 }
