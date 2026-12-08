@@ -148,7 +148,7 @@ screen_action_batch:
   max_capture_images: 10
   # Aggregate native + model bytes for a capture batch, separate from each blob's 8 MiB read limit.
   max_capture_bytes: 33554432
-  max_drag_repeat: 1
+  max_drag_repeat: 5
   # Separate, unchanged control regions only; each drag still settles and checks its effect.
   max_regional_drags: 2
   decision_boundary_operations: [drag, swipe, path]

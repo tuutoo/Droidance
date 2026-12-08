@@ -1,10 +1,50 @@
 #!/usr/bin/env python3
-"""Check localized resources and the exported public schema contract."""
+"""Check public source boundaries, localized resources and exported schemas."""
 from pathlib import Path
 import json
 import re
+import subprocess
 import xml.etree.ElementTree as ET
 root = Path(__file__).resolve().parents[1]
+
+
+def verify_public_checkout():
+    if not (root / ".git").exists():
+        return
+    ignored_paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--ignored", "--exclude-from=.gitignore"],
+        cwd=root,
+    ).split(b"\0")
+    agent_files = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", ":(glob)**/AGENTS.md"], cwd=root,
+    ).split(b"\0")
+    prohibited = sorted((set(ignored_paths) | set(agent_files)) - {b""})
+    if prohibited:
+        paths = "\n".join("  " + path.decode(errors="replace") for path in prohibited)
+        raise SystemExit(f"Local-only files are tracked in the public checkout:\n{paths}")
+
+
+def verify_prompt_language():
+    rule_dir = root / "app/src/main/assets/rules"
+    skill_dir = root / "skills"
+    han = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]")
+    for path in sorted([*rule_dir.glob("*.md"), *skill_dir.rglob("*.md")]):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        start = 0
+        if path.name == "SKILL.md" and lines[:1] == ["---"]:
+            try:
+                start = lines.index("---", 1) + 1
+            except ValueError:
+                raise SystemExit(f"{path.relative_to(root)}: unclosed Skill front matter")
+        for number, line in enumerate(lines[start:], start + 1):
+            if han.search(line):
+                raise SystemExit(f"{path.relative_to(root)}:{number}: use English in bundled instructions")
+
+
+verify_public_checkout()
+verify_prompt_language()
+
+
 def strings(module, locale):
     return {item.attrib["name"]: item for item in ET.parse(root / f"{module}/src/main/res/{locale}/strings.xml").getroot() if "name" in item.attrib}
 def format_arguments(text):
@@ -58,4 +98,4 @@ for source in (root / "core/persistence/src/main").rglob("*Database.kt"):
         directory = root / "core/persistence/schemas" / f"{package[1]}.{source.stem}"
         assert max(int(p.stem) for p in directory.glob("*.json")) == int(version[1]), source
 assert not any("fallbackToDestructiveMigration" in source.read_text() for source in (root / "app/src/main").rglob("*.kt"))
-print("Locale, local transport policy wiring and exported Room schema contracts verified")
+print("Public checkout, prompt text, locale, local transport and Room schema contracts verified")

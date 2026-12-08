@@ -26,6 +26,7 @@ import com.droidance.core.agent.llm.session.ModelSessionKey
 import com.droidance.core.agent.llm.session.ProviderHandleInvalidated
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
@@ -35,6 +36,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -46,6 +49,8 @@ class RoomAgentEventStore(
     private val beforeInsert: (index: Int, draft: AgentEventDraft) -> Unit = { _, _ -> }
 ) : AgentEventStore {
     private val dao = database.agentEventDao()
+    private val projectionSessions = ConcurrentHashMap<String, AgentEventReadModelProjector.ThreadProjectionSession>()
+    private val projectionLocks = ConcurrentHashMap<String, Mutex>()
 
     override suspend fun append(event: AgentEventDraft): AgentEventEnvelope =
         appendAtomically(listOf(event)).single()
@@ -269,7 +274,12 @@ class RoomAgentEventStore(
                 throw AgentEventConflictException("Thread $threadId cannot be purged with an open Turn")
             }
         }
-        threadIds.sumOf { dao.deleteEventsForThread(it) }
+        val deleted = threadIds.sumOf { dao.deleteEventsForThread(it) }
+        threadIds.forEach { threadId ->
+            projectionSessions.remove(threadId)
+            projectionLocks.remove(threadId)
+        }
+        deleted
     }
 
     override suspend fun allReferencedBlobRefs(): Set<String> {
@@ -354,12 +364,8 @@ class RoomAgentEventStore(
         )
         return appendChecked(draft) {
             requireOpenTurn(scope.threadId, scope.turnId)
-            require(dao.eventsForTurn(scope.turnId).none {
-                it.eventKind in setOf(AgentEventKind.MODEL_SESSION_ACTIVATED.name, AgentEventKind.MODEL_LOCAL_SESSION_ACTIVATED.name)
-            }) { "A Turn can activate its Android model session only once" }
-            require(dao.eventsForTurn(scope.turnId).none {
-                it.eventKind == AgentEventKind.EXECUTION_ATTEMPT_CREATED.name
-            }) { "Model session activation must precede device execution" }
+            val turnEvents = dao.eventsForTurn(scope.turnId).map(AgentEventEntity::toEnvelope)
+            AgentEventReadModelProjector.validateModelSessionActivation(turnEvents, draft.eventKind, payload)
         }
     }
 
@@ -424,7 +430,10 @@ class RoomAgentEventStore(
             payloadJson = Json.encodeToString(payload),
             idempotencyKey = "notice:$noticeId"
         )
-        return appendChecked(draft) { requireOpenTurn(scope.threadId, scope.turnId) }
+        return appendChecked(draft) {
+            requireOpenTurn(scope.threadId, scope.turnId)
+            requireUniqueMessageId(scope.threadId, noticeId)
+        }
     }
 
     /**
@@ -685,9 +694,24 @@ class RoomAgentEventStore(
                     )
                 }
             }
+            plan.drafts.forEach { draft ->
+                if (draft.eventKind == AgentEventKind.ASSISTANT_MESSAGE) {
+                    AgentEventReadModelProjector.extractMessageId(draft.eventKind, draft.payloadJson)?.let { msgId ->
+                        requireUniqueMessageId(plan.scope.threadId, msgId)
+                    }
+                }
+            }
             when (val preparedAttempt = plan.preparedExecution.attemptBinding) {
                 is PreparedAttemptBinding.New -> {
                     val attempt = checkNotNull(plan.preparedExecution.attempt)
+                    if (dao.eventsForTurn(plan.scope.turnId).any {
+                            it.eventKind == AgentEventKind.MODEL_LOCAL_SESSION_ACTIVATED.name
+                        }
+                    ) {
+                        throw AgentEventConflictException(
+                            "Local knowledge Turn ${plan.scope.turnId} cannot create a device ExecutionAttempt"
+                        )
+                    }
                     if (activeAttemptsForTurn(plan.scope.threadId, plan.scope.turnId).isNotEmpty()) {
                         throw AgentEventConflictException(
                             "Turn ${plan.scope.turnId} already has an active ExecutionAttempt"
@@ -836,11 +860,8 @@ class RoomAgentEventStore(
 
     override suspend fun unfinishedTurnScopesForRecovery(): List<TurnEventScope> =
         database.withTransaction {
-            dao.unfinishedTurnStarts().map { start ->
-                val turnId = start.turnId ?: throw AgentEventConflictException(
-                    "Unfinished Turn start ${start.eventId} has no turnId"
-                )
-                requireOpenTurn(start.threadId, turnId)
+            dao.unfinishedTurnStarts().mapNotNull { start ->
+                val turnId = start.turnId ?: return@mapNotNull null
                 TurnEventScope(start.threadId, turnId)
             }
         }
@@ -1255,18 +1276,14 @@ class RoomAgentEventStore(
      * Journal or Detail caches for thread metadata, messages or activity.
      */
     override suspend fun threadReadModel(threadId: String): AgentThreadReadModel? = withContext(Dispatchers.Default) {
-        val events = dao.eventsForThread(threadId).map(AgentEventEntity::toEnvelope)
-        events.takeIf(List<AgentEventEnvelope>::isNotEmpty)
-            ?.let(AgentEventReadModelProjector::project)
+        projectThreadIncremental(threadId)
     }
 
     override suspend fun latestConversationThreadId(): String? = withContext(Dispatchers.Default) {
         // Read only IDs first. Normally a single replay is enough, even with years of history.
         // Keep the same quarantine boundary as the conversation list when a candidate is corrupt.
         dao.conversationThreadIdsByRecency().firstOrNull { threadId ->
-            val result = AgentThreadProjectionResult.fromEvents(
-                dao.eventsForThread(threadId).map(AgentEventEntity::toEnvelope)
-            )
+            val result = projectThreadResultIncremental(threadId)
             (result as? AgentThreadProjectionResult.Projected)?.thread?.let {
                 !it.metadata.tombstoned && it.conversation.entries.isNotEmpty()
             } == true
@@ -1276,8 +1293,7 @@ class RoomAgentEventStore(
     override suspend fun activeThreadReadModels(): List<AgentThreadReadModel> = withContext(Dispatchers.Default) {
         val projections = buildList {
             dao.createdThreadIds().forEach { threadId ->
-                val events = dao.eventsForThread(threadId).map(AgentEventEntity::toEnvelope)
-                when (val result = AgentThreadProjectionResult.fromEvents(events)) {
+                when (val result = projectThreadResultIncremental(threadId)) {
                     is AgentThreadProjectionResult.Projected -> result.thread?.let(::add)
                     is AgentThreadProjectionResult.Quarantined -> Unit
                 }
@@ -1291,9 +1307,7 @@ class RoomAgentEventStore(
     override fun observeThreadReadModel(threadId: String): Flow<AgentThreadReadModel?> =
         dao.observeThreadRevision(threadId)
             .projectThreadRevisions {
-                dao.eventsForThread(threadId).takeIf(List<AgentEventEntity>::isNotEmpty)
-                    ?.map(AgentEventEntity::toEnvelope)
-                    ?.let(AgentEventReadModelProjector::project)
+                projectThreadIncremental(threadId)
             }
 
     /**
@@ -1303,10 +1317,53 @@ class RoomAgentEventStore(
     override fun observeThreadProjectionResult(threadId: String): Flow<AgentThreadProjectionResult> =
         dao.observeThreadRevision(threadId)
             .projectThreadRevisions {
-                AgentThreadProjectionResult.fromEvents(
-                    dao.eventsForThread(threadId).map(AgentEventEntity::toEnvelope)
-                )
+                projectThreadResultIncremental(threadId)
             }
+
+    private suspend fun projectThreadIncremental(threadId: String): AgentThreadReadModel? =
+        projectionLocks.computeIfAbsent(threadId) { Mutex() }.withLock {
+            val latestSeq = dao.maxSequenceForThread(threadId)
+            if (latestSeq == null) {
+                projectionSessions.remove(threadId)
+                return@withLock null
+            }
+            val existing = projectionSessions[threadId]
+            if (existing != null && existing.lastSequence == latestSeq) {
+                return@withLock existing.snapshot()
+            }
+            if (existing != null && existing.lastSequence < latestSeq) {
+                val delta = dao.eventsForThreadAfter(threadId, existing.lastSequence)
+                    .map(AgentEventEntity::toEnvelope)
+                if (delta.isNotEmpty()) {
+                    return@withLock try {
+                        existing.advance(delta)
+                    } catch (error: Throwable) {
+                        projectionSessions.remove(threadId)
+                        throw error
+                    }
+                }
+            }
+            projectionSessions.remove(threadId)
+            val allEvents = dao.eventsForThread(threadId).map(AgentEventEntity::toEnvelope)
+            if (allEvents.isEmpty()) return@withLock null
+            val fresh = AgentEventReadModelProjector.newSession(threadId)
+            val projected = fresh.advance(allEvents)
+            projectionSessions[threadId] = fresh
+            projected
+        }
+
+    private suspend fun projectThreadResultIncremental(threadId: String): AgentThreadProjectionResult =
+        try {
+            AgentThreadProjectionResult.Projected(projectThreadIncremental(threadId))
+        } catch (error: AgentEventProjectionException) {
+            AgentThreadProjectionResult.Quarantined(
+                AgentEventProjectionFailureSnapshot(
+                    code = error.code,
+                    eventId = error.eventId,
+                    detail = error.message.orEmpty()
+                )
+            )
+        }
 
     override fun observeActiveThreadReadModels(): Flow<List<AgentThreadReadModel>> =
         dao.observeCreatedThreadIds()
@@ -1362,6 +1419,7 @@ class RoomAgentEventStore(
                     "Turn ${scope.turnId} already has its starting UserMessage"
                 )
             }
+            requireUniqueMessageId(scope.threadId, messageId)
         }
     }
 
@@ -1821,14 +1879,47 @@ class RoomAgentEventStore(
         )
     }
 
+    private suspend fun requireUniqueMessageId(threadId: String, messageId: String) {
+        val duplicate = dao.messageEventsForThread(threadId).any { entity ->
+            val kind = AgentEventKind.valueOf(entity.eventKind)
+            AgentEventReadModelProjector.extractMessageId(kind, entity.payloadJson) == messageId
+        }
+        if (duplicate) {
+            throw AgentEventConflictException(
+                "Message identity $messageId is already used in Thread $threadId"
+            )
+        }
+    }
+
     private suspend fun requireCurrentDurableEpoch(
         turnId: String,
         currentSession: ModelSessionKey
     ) {
-        val turn = threadReadModel(currentSession.identity.threadId)?.turns?.singleOrNull {
-            it.turnId == turnId
+        val events = dao.eventsForTurn(turnId)
+        val turnStart = events.singleOrNull {
+            it.eventKind == AgentEventKind.TURN_STARTED.name
+        } ?: throw AgentEventConflictException("Turn $turnId has no unique durable start")
+        if (turnStart.threadId != currentSession.identity.threadId) {
+            throw AgentEventConflictException("Turn $turnId belongs to another Thread")
         }
-        if (turn?.modelSessionEpoch != currentSession.epoch || turn.modelSessionIdentity != currentSession.identity) {
+        var durableIdentity = decodeEventPayload(turnStart, TurnStartedEventPayload.serializer()).modelSessionIdentity
+        var durableEpoch = 0L
+        for (event in events) {
+            when (event.eventKind) {
+                AgentEventKind.MODEL_SESSION_ACTIVATED.name,
+                AgentEventKind.MODEL_LOCAL_SESSION_ACTIVATED.name -> {
+                    val activated = decodeEventPayload(event, ModelSessionActivatedEventPayload.serializer())
+                    durableIdentity = activated.modelSessionIdentity
+                    durableEpoch = activated.currentEpoch
+                }
+                AgentEventKind.MODEL_SESSION_EPOCH_ADVANCED.name -> {
+                    val advanced = decodeEventPayload(event, ModelSessionEpochAdvancedEventPayload.serializer())
+                    durableIdentity = advanced.identity
+                    durableEpoch = advanced.currentEpoch
+                }
+            }
+        }
+        if (durableEpoch != currentSession.epoch || durableIdentity != currentSession.identity) {
             throw AgentEventConflictException(
                 "Model session does not match the current durable epoch and identity"
             )
@@ -2051,6 +2142,15 @@ class RoomAgentEventStore(
         )
 
         val coordinatedEventKinds = setOf(
+            AgentEventKind.THREAD_CREATED,
+            AgentEventKind.THREAD_METADATA_CHANGED,
+            AgentEventKind.THREAD_PIN_CHANGED,
+            AgentEventKind.THREAD_TOMBSTONED,
+            AgentEventKind.TURN_STARTED,
+            AgentEventKind.USER_MESSAGE,
+            AgentEventKind.USER_STEER,
+            AgentEventKind.MEMORY_CONTEXT_LOADED,
+            AgentEventKind.SYSTEM_NOTICE,
             AgentEventKind.CONTEXT_CHECKPOINT,
             AgentEventKind.MODEL_SESSION_EPOCH_ADVANCED,
             AgentEventKind.MODEL_SESSION_ACTIVATED,

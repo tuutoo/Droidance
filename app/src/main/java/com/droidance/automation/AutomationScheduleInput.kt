@@ -3,7 +3,7 @@
 
 package com.droidance.automation
 
-import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.format.DateTimeParseException
 import kotlinx.serialization.json.*
 
@@ -11,13 +11,33 @@ internal class AutomationStartTimeException(val code: String, val repair: String
 
 /** Shared protocol for model drafts and the Agent tool; relative offsets use a host-owned clock. */
 object AutomationScheduleInput {
+    private fun absoluteInput(value: JsonElement?, code: String): String? = when (value) {
+        null, JsonNull -> null
+        is JsonPrimitive -> value.content
+        else -> throw AutomationStartTimeException(code, "Use an ISO-8601 date and time with an explicit UTC offset.")
+    }
+
+    private fun parseIsoOffsetMillis(raw: String, code: String): Long {
+        val millis = try {
+            OffsetDateTime.parse(raw).toInstant().toEpochMilli()
+        } catch (_: DateTimeParseException) {
+            throw AutomationStartTimeException(code, "Use an ISO-8601 date and time with an explicit UTC offset.")
+        } catch (_: ArithmeticException) {
+            throw AutomationStartTimeException(code, "Provide a deadline within the supported date range.")
+        }
+        if (millis <= 0L) {
+            throw AutomationStartTimeException(code, "Provide a deadline within the supported date range.")
+        }
+        return millis
+    }
+
     fun parse(value: JsonObject, referenceTimeMs: Long): AutomationSchedule {
         fun text(key: String) = value[key]?.jsonPrimitive?.contentOrNull
         fun number(key: String, default: Long = 0L): Long = value[key]?.let {
             if (it is JsonNull) default else requireNotNull(it.jsonPrimitive.longOrNull) { "INVALID_$key" }
         } ?: default
         val cadence = AutomationCadence.valueOf(requireNotNull(text("cadence")).uppercase())
-        val runAtInput = text("run_at")
+        val runAtInput = absoluteInput(value["run_at"], "INVALID_RUN_AT")
         val delayInput = value["delay_minutes"]?.takeUnless { it is JsonNull }
         val usesStartTime = cadence == AutomationCadence.ONCE || cadence == AutomationCadence.INTERVAL
         val startTimeRepair = "Provide exactly one of run_at or delay_minutes."
@@ -27,13 +47,7 @@ object AutomationScheduleInput {
         if (usesStartTime && runAtInput == null && delayInput == null) {
             throw AutomationStartTimeException("MISSING_START_TIME", startTimeRepair)
         }
-        val absolute = try {
-            runAtInput?.let { Instant.parse(it).toEpochMilli() }
-        } catch (_: DateTimeParseException) {
-            throw AutomationStartTimeException("INVALID_RUN_AT", "Use an ISO-8601 date and time with an explicit UTC offset.")
-        } catch (_: ArithmeticException) {
-            throw AutomationStartTimeException("INVALID_RUN_AT", "Provide a deadline within the supported date range.")
-        }
+        val absolute = runAtInput?.let { parseIsoOffsetMillis(it, "INVALID_RUN_AT") }
         val delay = delayInput?.let {
             it.jsonPrimitive.longOrNull?.takeIf { minutes -> minutes >= 0 }
                 ?: throw AutomationStartTimeException("INVALID_DELAY", "Use a nonnegative whole number of minutes.")
@@ -47,6 +61,8 @@ object AutomationScheduleInput {
         } catch (_: ArithmeticException) {
             throw AutomationStartTimeException("INVALID_DELAY", "Provide a delay within the supported date range.")
         }
+        val endAt = absoluteInput(value["end_at"], "INVALID_END_AT")
+            ?.let { parseIsoOffsetMillis(it, "INVALID_END_AT") } ?: 0L
         return AutomationSchedule(
             cadence = cadence,
             hour = if (cadence in setOf(AutomationCadence.DAILY, AutomationCadence.WEEKLY))
@@ -58,7 +74,7 @@ object AutomationScheduleInput {
             timeZoneId = requireNotNull(text("time_zone")),
             runAtMs = runAt,
             intervalMinutes = number("interval_minutes"),
-            endAtMs = text("end_at")?.let { Instant.parse(it).toEpochMilli() } ?: 0L,
+            endAtMs = endAt,
             maxOccurrences = number("max_occurrences"),
             missedPolicy = text("missed_policy")?.let { AutomationMissedPolicy.valueOf(it.uppercase()) }
                 ?: AutomationMissedPolicy.RUN_ONCE

@@ -317,6 +317,7 @@ fun AppNavigation(
             composable(SubRoutes.SKILLS) {
                 SkillsScreen(
                     onNavigateBack = { navController.popBackStack() },
+                    onConnectDevice = { navController.navigate(SubRoutes.DEVICE_CONNECTION) },
                     onAuthorSkill = { prompt ->
                         // Keep an unsaved skill editor available when returning from assistance.
                         navController.navigate(SubRoutes.buildNewChatRoute(prompt, autoSend = true)) {
@@ -336,6 +337,7 @@ fun AppNavigation(
                 SkillsScreen(
                     initialSelectedSkillKey = entry.arguments?.getString("key"),
                     onNavigateBack = { navController.popBackStack() },
+                    onConnectDevice = { navController.navigate(SubRoutes.DEVICE_CONNECTION) },
                     onAuthorSkill = { prompt -> navController.navigate(SubRoutes.buildNewChatRoute(prompt, autoSend = true)) },
                     onSelectSkill = { skill -> navController.navigateToNewConversation(skillId = skill.id, skillDraft = skill.isDraft) }
                 )

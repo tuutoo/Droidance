@@ -30,19 +30,19 @@ Choose a materially different grounded method for the remaining requirement, or 
 
 
 ## gesture_capture_policy
-{"initialWaitMs":250,"timeoutMs":600,"intervalMs":120,"stableSamples":2,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":1500,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":120}
+{"initialWaitMs":150,"timeoutMs":600,"intervalMs":80,"stableSamples":2,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":1500,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":100}
 
 ## drag_capture_policy
-{"initialWaitMs":150,"timeoutMs":1500,"intervalMs":100,"stableSamples":3,"pixelDelta":8,"changedFraction":0.001,"localizedMotionMaxFraction":0.0,"localizedMotionSamples":3,"settleExtensionMs":1500,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":200}
+{"initialWaitMs":100,"timeoutMs":1500,"intervalMs":70,"stableSamples":3,"pixelDelta":8,"changedFraction":0.001,"localizedMotionMaxFraction":0.0,"localizedMotionSamples":3,"settleExtensionMs":1500,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":140}
 
 ## action_capture_policy
-{"initialWaitMs":350,"timeoutMs":800,"intervalMs":120,"stableSamples":3,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":2500,"lateChangeProbeMs":600,"newViewChangedFraction":0.3,"quietViewChangedFraction":0.01,"minStableMs":240}
+{"initialWaitMs":200,"timeoutMs":800,"intervalMs":80,"stableSamples":3,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":2500,"lateChangeProbeMs":600,"newViewChangedFraction":0.3,"quietViewChangedFraction":0.01,"minStableMs":160}
 
 ## text_input_capture_policy
-{"initialWaitMs":100,"timeoutMs":500,"intervalMs":80,"stableSamples":2,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":800,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":80}
+{"initialWaitMs":60,"timeoutMs":500,"intervalMs":60,"stableSamples":2,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":800,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":60}
 
 ## collection_capture_policy
-{"initialWaitMs":350,"timeoutMs":2000,"intervalMs":120,"stableSamples":3,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":1500,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":240}
+{"initialWaitMs":180,"timeoutMs":2000,"intervalMs":80,"stableSamples":3,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":1500,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":160}
 
 ## input_settle_policy
-{"initialWaitMs":0,"timeoutMs":1500,"intervalMs":100,"stableSamples":3,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":0,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":200}
+{"initialWaitMs":0,"timeoutMs":1500,"intervalMs":60,"stableSamples":3,"pixelDelta":8,"changedFraction":0.005,"localizedMotionMaxFraction":0.15,"localizedMotionSamples":3,"settleExtensionMs":0,"lateChangeProbeMs":0,"newViewChangedFraction":1.0,"quietViewChangedFraction":0.0,"minStableMs":120}

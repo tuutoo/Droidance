@@ -9,9 +9,12 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.droidance.R
+import com.droidance.agent.isRuntimeUnavailable
 import com.droidance.config.LanguageManager
 import com.droidance.core.knowledge.skill.SkillEngine
 import com.droidance.core.knowledge.skill.SkillInfo
+import com.droidance.runtime.RuntimeConnectionState
+import com.droidance.runtime.RuntimeProcessClient
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +25,8 @@ import kotlinx.coroutines.withContext
 import java.io.InputStream
 import javax.inject.Inject
 
+enum class SkillsLoadStatus { LOADING, READY, UNAVAILABLE }
+
 data class SkillEditorState(val skillId: String, val name: String, val description: String, val body: String, val revision: String,
     val language: String, val displayName: String, val displayDescription: String)
 
@@ -29,10 +34,13 @@ data class SkillEditorState(val skillId: String, val name: String, val descripti
 class SkillsViewModel @Inject constructor(
     private val skillEngine: SkillEngine,
     private val agentRuntime: com.droidance.agent.AgentRuntime,
+    private val runtimeClient: RuntimeProcessClient,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
     private val _skills = MutableStateFlow<List<SkillInfo>>(emptyList())
     val skills: StateFlow<List<SkillInfo>> = _skills
+    private val _loadStatus = MutableStateFlow(SkillsLoadStatus.LOADING)
+    val loadStatus: StateFlow<SkillsLoadStatus> = _loadStatus
     private val _editing = MutableStateFlow<SkillEditorState?>(null)
     val editing: StateFlow<SkillEditorState?> = _editing
     private val _operationMessage = MutableStateFlow<String?>(null)
@@ -48,7 +56,16 @@ class SkillsViewModel @Inject constructor(
     private val _autoDraft = MutableStateFlow(draftPreferences.getBoolean("auto_draft", false))
     val autoDraft: StateFlow<Boolean> = _autoDraft
     val draftWorkState = agentRuntime.skillDraftWorkState
-    init { loadSkills() }
+    init {
+        loadSkills()
+        viewModelScope.launch {
+            runtimeClient.connectionState.collect { state ->
+                if (state == RuntimeConnectionState.CONNECTED && _loadStatus.value != SkillsLoadStatus.READY) {
+                    loadSkills()
+                }
+            }
+        }
+    }
 
     fun loadSkills() { viewModelScope.launch {
         try {
@@ -57,7 +74,18 @@ class SkillsViewModel @Inject constructor(
             _assessments.value = withContext(Dispatchers.IO) {
                 loaded.associate { it.selectionKey to skillEngine.assessments(it.id, it.isDraft) }
             }
-        } catch (error: Exception) { reportOperationFailure(error) }
+            _loadStatus.value = SkillsLoadStatus.READY
+            if (_operationFailure.value?.messageRes == R.string.runtime_unavailable_error) {
+                _operationFailure.value = null
+            }
+        } catch (error: Exception) {
+            if (error.isRuntimeUnavailable()) {
+                _loadStatus.value = SkillsLoadStatus.UNAVAILABLE
+            } else {
+                if (_skills.value.isEmpty()) _loadStatus.value = SkillsLoadStatus.UNAVAILABLE
+                reportOperationFailure(error)
+            }
+        }
     } }
     fun setAutoDraft(value: Boolean) {
         draftPreferences.edit().putBoolean("auto_draft", value).apply()

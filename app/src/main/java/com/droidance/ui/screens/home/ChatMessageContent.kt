@@ -161,7 +161,9 @@ private fun EventStoreTaskCardBubble(
     val intervention = presentation.handoffReason(liveIntervention)
     val dialogue = presentation.liveDialogue(liveReply)
     val opening = publicDialogueText(presentation.opening)
-    val finalSummary = publicDialogueText(presentation.finalSummary)
+    val finalSummary = if (presentation.isProcessRecoveryInterrupted) {
+        stringResource(R.string.execution_interrupted_result)
+    } else publicDialogueText(presentation.finalSummary)
     val liveStatus = remember(presentation, isStreaming, isPaused) { presentation.liveStatus(isStreaming, isPaused) }
     val progressHistory = remember(presentation, isStreaming, isPaused) {
         presentation.progressHistory(isStreaming, isPaused)

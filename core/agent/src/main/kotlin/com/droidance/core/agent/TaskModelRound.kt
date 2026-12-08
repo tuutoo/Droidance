@@ -277,7 +277,7 @@ internal suspend fun TaskTurnSession.runModelRound(repairPurpose: RepairPurpose)
     val finishedForImages = imageEvents.filter { it.eventKind == com.droidance.core.agent.event.AgentEventKind.TOOL_FINISHED }
     val latestFinishedRound = finishedForImages.lastOrNull()?.roundId
     val reviewSourceRefs = CompletionReviewImages.resolve(
-        eventStore.eventsForTurn(durableTurn.scope.turnId), durableTurn.scope.threadId,
+        imageEvents, durableTurn.scope.threadId,
         durableTurn.scope.turnId, completionReviewGate.pendingSources())
     val imageResults = finishedForImages.map {
         it to Json.decodeFromString<com.droidance.core.agent.event.ToolFinishedEventPayload>(it.payloadJson).result
@@ -332,7 +332,7 @@ internal suspend fun TaskTurnSession.runModelRound(repairPurpose: RepairPurpose)
     // Explicit image reads must all be budgeted before compaction and provider assembly.
     val historicalImageLimit = thresholds.contextRecentImageLimit.coerceAtLeast(
         explicitHistoricalRefs.filter { it !in captureSourceRefs }.distinct().size)
-    val userSuppliedImages = eventStore.eventsForTurn(durableTurn.scope.turnId).any {
+    val userSuppliedImages = imageEvents.any {
         it.eventKind == com.droidance.core.agent.event.AgentEventKind.USER_STEER &&
             Json.decodeFromString<com.droidance.core.agent.event.UserTextEventPayload>(it.payloadJson).attachments.isNotEmpty()
     }
@@ -373,7 +373,7 @@ internal suspend fun TaskTurnSession.runModelRound(repairPurpose: RepairPurpose)
             }
     val decisionFrameBytes = pendingScreenshot
         ?.takeIf { canAttachScreenshot }
-        ?.let(::decodeModelFrame)
+        ?.let { pendingObservation?.modelImageBytes ?: decodeModelFrame(it) }
     val decisionFrameSha256 = pendingScreenshot?.takeIf { canAttachScreenshot }?.let {
         pendingObservation?.nativeFrameSha256 ?: (pendingObservation?.nativeImagePng ?: decisionFrameBytes)?.let { bytes ->
             java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -390,13 +390,16 @@ internal suspend fun TaskTurnSession.runModelRound(repairPurpose: RepairPurpose)
     )
     terminalObservationRefVisibleToModel = decisionFrameObservation?.id
     pendingObservation?.let { observation ->
-        val decodedFallback by lazy { decisionFrameBytes ?: pendingScreenshot?.let(::decodeModelFrame) }
+        val decodedFallback by lazy {
+            decisionFrameBytes ?: observation.modelImageBytes ?: pendingScreenshot?.let(::decodeModelFrame)
+        }
         val fingerprint = observation.nativeVisualFingerprint ?: decodedFallback?.let { bytes ->
             runCatching { toolExecutor.screenVisualFingerprint(bytes) }.getOrNull()
         }
-        val changeSignature = (observation.nativeImagePng ?: decodedFallback)?.let { bytes ->
-            runCatching { toolExecutor.screenChangeSignature(bytes) }.getOrNull()
-        }
+        val changeSignature = observation.nativeChangeSignature
+            ?: (observation.nativeImagePng ?: decodedFallback)?.let { bytes ->
+                runCatching { toolExecutor.screenChangeSignature(bytes) }.getOrNull()
+            }
         observationRecovery.observe(
             sessionIdentity = "${observation.executionId}:${observation.backendSessionId}:${observation.displayId}",
             scope = "${observation.rotationDegrees}:${observation.frameOrigin}:${observation.frameSize}:${observation.frameScale}",
@@ -574,7 +577,7 @@ internal suspend fun TaskTurnSession.runModelRound(repairPurpose: RepairPurpose)
     // Without a checkpoint or a focused projection, every settled call and receipt is already
     // in the request history; the tail then carries only state that history does not hold.
     val settledHistoryRetained = !focusedReview && !focusedRecovery && !finalizationRepair &&
-        eventStore.latestContextCheckpointForTurn(durableTurn.scope.turnId) == null
+        turnEventsForContext.none { it.eventKind == AgentEventKind.CONTEXT_CHECKPOINT }
     val taskExecutionFacts = listOf(com.droidance.core.agent.event.TaskExecutionFacts.render(
         turnEventsForContext,
         durableTurn.scope.threadId,
@@ -614,13 +617,12 @@ internal suspend fun TaskTurnSession.runModelRound(repairPurpose: RepairPurpose)
         else com.droidance.core.agent.tools.ObservationModes.NONE
     val freshScreenStateForRound = textObservationForRound
     var contextCapacityText = ""
-    val requirementsEvents = eventStore.eventsForTurn(durableTurn.scope.turnId)
     val taskRequirements = com.droidance.core.agent.event.TaskRequirementPlan.modelContext(
-        requirementsEvents, durableTurn.scope.threadId, durableTurn.scope.turnId
+        turnEventsForContext, durableTurn.scope.threadId, durableTurn.scope.turnId
     )
     val reviewSourceIndex = if (completionReviewContext.active || observationReplanContext.active)
         com.droidance.core.agent.event.SessionEvidenceProjector.sourceIndex(
-            requirementsEvents,
+            turnEventsForContext,
             durableTurn.scope.threadId, durableTurn.scope.turnId, limit = 32, includeTextContent = false,
             preferredRefs = completionReviewGate.candidateSourceRefs(), requester = durableTurn.scope
         ).toString() else ""
@@ -721,9 +723,21 @@ internal suspend fun TaskTurnSession.runModelRound(repairPurpose: RepairPurpose)
             terminal = TurnTerminal.SYSTEM_ERROR
         ))
     }
-    val parentCheckpoint = eventStore.latestContextCheckpointForTurn(durableTurn.scope.turnId)
+    val postCheckpointEvents = if (durableContextDecision is ContextCheckpointDecision.CheckpointReady) {
+        eventStore.eventsForTurn(durableTurn.scope.turnId)
+    } else {
+        turnEventsForContext
+    }
+    val parentCheckpoint = postCheckpointEvents.lastOrNull {
+        it.eventKind == AgentEventKind.CONTEXT_CHECKPOINT
+    }?.let { event ->
+        com.droidance.core.agent.context.ContextCheckpointRecord(
+            eventId = event.eventId,
+            payload = Json.decodeFromString(event.payloadJson)
+        )
+    }
     val durableProjection = DurableContextProjector.project(
-        events = eventStore.eventsForTurn(durableTurn.scope.turnId),
+        events = postCheckpointEvents,
         parentCheckpoint = parentCheckpoint
     )
     val retainedImagesStartedNs = System.nanoTime()
@@ -741,13 +755,13 @@ internal suspend fun TaskTurnSession.runModelRound(repairPurpose: RepairPurpose)
     val activeLoadedRefs = historicalImages.imageContentRefs.values.toSet() +
         historicalImages.currentImageRefs
     val restoredReviewSources = if (streamRequestPlan.imageIncluded) withContext(Dispatchers.IO) {
-        RetainedReviewSources.load(eventStore.eventsForTurn(durableTurn.scope.turnId), durableTurn.scope,
+        RetainedReviewSources.load(postCheckpointEvents, durableTurn.scope,
             requestedHistoricalRefs.toSet() - activeLoadedRefs, blobStore,
             currentImage = pendingScreenshot.takeIf { canAttachScreenshot })
     } else RetainedReviewSources.Loaded(emptyList(), emptySet(),
         requestedHistoricalRefs.associateWith { "MODEL_IMAGE_UNSUPPORTED" })
     val retainedImagesNanos = System.nanoTime() - retainedImagesStartedNs
-    val inputEvents = eventStore.eventsForTurn(durableTurn.scope.turnId)
+    val inputEvents = postCheckpointEvents
     val lastInputBoundary = inputEvents.lastOrNull {
         it.eventKind == com.droidance.core.agent.event.AgentEventKind.MODEL_ROUND_STARTED
     }?.sequence ?: 0L
@@ -1052,12 +1066,17 @@ internal suspend fun TaskTurnSession.runModelRound(repairPurpose: RepairPurpose)
                 tool.parameters.forEach { (name, parameter) -> put(name, parameter.toJsonSchema()) }
             }) }
         })
+        val elevateReasoning = when {
+            focusedReview -> completionReviewContext.deliveredRounds == 0
+            focusedRecovery || finalizationRepair -> observationReplanContext.deliveredRounds == 0
+            else -> false
+        }
         val streamCapture = operatorStreamCollector.collect(
             diagnosticScope = checkNotNull(roundSession.pending).scope.let {
                 com.droidance.core.model.llm.ModelDiagnosticScope(it.threadId, it.turnId, it.roundId)
             },
             requestPlan = streamRequestPlan,
-            reasoningEffort = reasoningControl.effortFor(focusedRound = isolatedHistory),
+            reasoningEffort = reasoningControl.effortFor(focusedRound = elevateReasoning),
             messages = messagesForLLM,
             tools = toolsForRound,
             systemPrompt = systemPrompt,
@@ -1078,6 +1097,8 @@ internal suspend fun TaskTurnSession.runModelRound(repairPurpose: RepairPurpose)
             progress = streamProgress
         )
         reviewRequestCompleted = true
+        if (focusedReview) completionReviewContext.recordDeliveredRound()
+        if (focusedRecovery || finalizationRepair) observationReplanContext.recordDeliveredRound()
         fullContent = streamCapture.content
         fullReasoning = streamCapture.reasoning
         toolCallsMap.putAll(streamCapture.toolCalls)

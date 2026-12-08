@@ -847,7 +847,7 @@ class AgentRuntime @Inject constructor(
     ): RuntimeTurnOutcome = if (!processClient.isOwner) {
         processClient.conversation(conversationId, request, onStreamContent, onTurnStarted)
     } else idleWorkScheduler.runForeground {
-        processRecoveryCoordinator.awaitReady()
+        processRecoveryCoordinator.awaitReady(conversationId)
         if (_currentConversationId.value != conversationId) conversationEpoch += 1L
         _currentConversationId.value = conversationId
         val restoredHistory = conversationHistoryReader.read(conversationId)
@@ -1031,7 +1031,7 @@ class AgentRuntime @Inject constructor(
         prepareDevice: (() -> AutoCloseable)? = null,
         onTurnStarted: ((com.droidance.core.agent.event.TurnEventScope) -> Unit)? = null
     ): RuntimeTurnOutcome {
-        processRecoveryCoordinator.awaitReady()
+        processRecoveryCoordinator.awaitReady(_currentConversationId.value)
         val currentJob = coroutineContext[Job]
         val runtimeTaskId = runtimeTaskIdForSource(request.source)
         if (currentJob != null) turnJobs.begin(runtimeTaskId, currentJob)

@@ -188,9 +188,9 @@ class RuleConfigManager @Inject constructor(
             ?: error("Missing harness message: $key")
 
     private fun publicFallbackDocument(): LocalizedPublicFallbacks =
-        json.decodeFromString<LocalizedPublicFallbacks>(
-            readMarkdownSection("public_fallbacks.md", "translations")
-        ).also { it.validate() }
+        readJsonDocument("public_fallbacks.json", LocalizedPublicFallbacks.serializer()).also {
+            it.validate()
+        }
 
     fun publicFallback(key: String): String =
         publicFallbackDocument().text(languageManager.resolved().tag, key)
@@ -211,7 +211,7 @@ class RuleConfigManager @Inject constructor(
         documentCache.remove(fileName)
     }
 
-    /** 读取 Markdown 文档。用户 override 存在时完整替换内置文档。 */
+    /** 用户 override 存在时完整替换内置文档。 */
     fun readDocument(fileName: String): String {
         require(fileName.matches(SAFE_FILE_NAME)) { "Invalid rule file name: $fileName" }
         return documentCache[fileName] ?: synchronized(documentCache) {
@@ -222,6 +222,9 @@ class RuleConfigManager @Inject constructor(
                 ).also { documentCache[fileName] = it }
         }
     }
+
+    internal fun <T> readJsonDocument(fileName: String, deserializer: DeserializationStrategy<T>): T =
+        withOverrideFallback { json.decodeFromString(deserializer, readDocument(fileName)) }
 
     /** 读取指定二级 Markdown 标题下的正文。 */
     override fun readMarkdownSection(fileName: String, heading: String): String {

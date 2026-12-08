@@ -43,6 +43,7 @@ data class TurnPresentationUiState(
     val androidActivated: Boolean = false,
     val roundDetails: Map<String, ModelRoundDetailReadModel> = emptyMap(),
     val terminalStatus: String? = null,
+    val terminalDiagnosticCode: String? = null,
     val executionClock: TaskExecutionClock.Snapshot? = null,
     val messageId: String = "assistant:$turnId",
     val isCurrentSegment: Boolean = true,
@@ -53,6 +54,10 @@ data class TurnPresentationUiState(
 ) {
     val isTerminal: Boolean
         get() = isCurrentSegment && activity.state == TurnReadModelState.TERMINAL
+
+    val isProcessRecoveryInterrupted: Boolean
+        get() = isTerminal && terminalStatus == "interrupted" &&
+            terminalDiagnosticCode == com.droidance.core.agent.event.AgentRecoveryDiagnosticCode.PROCESS_RECOVERY
 
     fun isPaused(livePaused: Boolean = false): Boolean = isCurrentSegment && !isTerminal && (
         livePaused || activity.state == TurnReadModelState.WAITING_FOR_USER ||

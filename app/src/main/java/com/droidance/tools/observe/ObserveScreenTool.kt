@@ -68,7 +68,9 @@ class ObserveScreenTool @Inject constructor(
         val nativeImagePng: ByteArray? = null,
         val nativeFrameSha256: String? = null,
         val nativeVisualFingerprint: Long? = null,
-        val foregroundComponent: String? = null
+        val foregroundComponent: String? = null,
+        val modelImageBytes: ByteArray? = null,
+        val nativeChangeSignature: com.droidance.core.agent.ScreenChangeSignature? = null
     )
 
     private fun frameRecoveryRepeats(): Int =
@@ -100,7 +102,8 @@ class ObserveScreenTool @Inject constructor(
         val frameOrigin: Pair<Int, Int>,
         val readableText: String?,
         val screenText: String? = null,
-        val targets: List<ObservedTargetCache.TargetEntry> = emptyList()
+        val targets: List<ObservedTargetCache.TargetEntry> = emptyList(),
+        val modelImageBytes: ByteArray? = null
     )
 
     @Volatile
@@ -134,7 +137,8 @@ class ObserveScreenTool @Inject constructor(
         nativeImagePng: ByteArray? = null,
         nativeFrameSha256: String? = null,
         nativeVisualFingerprint: Long? = null,
-        foregroundComponent: String? = null
+        foregroundComponent: String? = null,
+        nativeChangeSignature: com.droidance.core.agent.ScreenChangeSignature? = null
     ) {
         publishPendingScreenshot(
             base64 = base64,
@@ -151,7 +155,9 @@ class ObserveScreenTool @Inject constructor(
             nativeImagePng = nativeImagePng,
             nativeFrameSha256 = nativeFrameSha256,
             nativeVisualFingerprint = nativeVisualFingerprint,
-            foregroundComponent = foregroundComponent
+            foregroundComponent = foregroundComponent,
+            modelImageBytes = frame?.jpegBytes,
+            nativeChangeSignature = nativeChangeSignature
         )
     }
 
@@ -170,7 +176,9 @@ class ObserveScreenTool @Inject constructor(
         nativeImagePng: ByteArray? = null,
         nativeFrameSha256: String? = null,
         nativeVisualFingerprint: Long? = null,
-        foregroundComponent: String? = null
+        foregroundComponent: String? = null,
+        modelImageBytes: ByteArray? = null,
+        nativeChangeSignature: com.droidance.core.agent.ScreenChangeSignature? = null
     ) {
         latestFrameTargets = targets
         setPendingVisionFrame?.invoke(
@@ -189,7 +197,9 @@ class ObserveScreenTool @Inject constructor(
                 nativeImagePng = nativeImagePng,
                 nativeFrameSha256 = nativeFrameSha256,
                 nativeVisualFingerprint = nativeVisualFingerprint,
-                foregroundComponent = foregroundComponent
+                foregroundComponent = foregroundComponent,
+                modelImageBytes = modelImageBytes,
+                nativeChangeSignature = nativeChangeSignature
             )
         )
     }
@@ -315,7 +325,9 @@ class ObserveScreenTool @Inject constructor(
                 nativeImagePng = bytes.takeIf { cached.mode == MODE_PURE_VLM },
                 nativeFrameSha256 = frame.sha256,
                 nativeVisualFingerprint = if (cached.mode == MODE_PURE_VLM) frame.visualFingerprint else null,
-                foregroundComponent = frame.foregroundComponent
+                foregroundComponent = frame.foregroundComponent,
+                modelImageBytes = cached.modelImageBytes,
+                nativeChangeSignature = if (cached.mode == MODE_PURE_VLM) frame.changeSignature else null
             )
             lastScreenFingerprint = fingerprint
             debugLogManager.appendEvent("⚡ observe_cache=hit mode=$perceptionMode fingerprint=$fingerprint")
@@ -327,7 +339,7 @@ class ObserveScreenTool @Inject constructor(
 
         if (perceptionMode == MODE_PURE_VLM) {
             val activeWindow = resolveActiveWindow(
-                localActionVerifier.currentForegroundComponentForContext(executionContext)
+                frame.foregroundComponent ?: localActionVerifier.currentForegroundComponentForContext(executionContext)
             )
             val screenSize = frame.physicalSize
             val modelFrame = frame.modelFrame(config)?.also(::logFrameScale)
@@ -344,7 +356,8 @@ class ObserveScreenTool @Inject constructor(
                 nativeImagePng = bytes,
                 nativeFrameSha256 = frame.sha256,
                 nativeVisualFingerprint = frame.visualFingerprint,
-                foregroundComponent = frame.foregroundComponent
+                foregroundComponent = frame.foregroundComponent,
+                nativeChangeSignature = frame.changeSignature
             )
             recordCuaFrameMetadata(
                 perceptionMode = MODE_PURE_VLM,
@@ -371,7 +384,8 @@ class ObserveScreenTool @Inject constructor(
                     frameOrigin = 0 to 0,
                     readableText = null,
                     screenText = null,
-                    targets = emptyList()
+                    targets = emptyList(),
+                    modelImageBytes = modelFrame?.jpegBytes
                 )
             )
             return ToolProtocolResult.success(responseText)

@@ -246,7 +246,8 @@ object ToolArgumentSchemaValidator {
                 selected?.isString == true && selected.contentOrNull !in allowed
             }
             if (disallowed != null) {
-                issues += "field $path is allowed only when ${disallowed.key} is ${disallowed.value.joinToString("|")}; omit it for this operation"
+                val allowedValues = disallowed.value.joinToString("|")
+                issues += "field $path is allowed only when ${disallowed.key} is $allowedValues; switch ${disallowed.key} to $allowedValues or omit $path"
             } else checkParameter(path, field, value, issues)
         }
     }

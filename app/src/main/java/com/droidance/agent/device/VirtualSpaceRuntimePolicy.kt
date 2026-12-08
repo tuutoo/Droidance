@@ -41,6 +41,29 @@ class VirtualSpaceRuntimePolicy @Inject constructor(
             .joinToString(" ")
     }
 
+    override fun checkBlackFrameColors(colors: IntArray): VirtualSpaceFrameInspector.BlackFrameCheck {
+        if (colors.isEmpty()) return BlackFrameCheck(isBlack = false, mean = 255.0, variance = 0.0)
+        var sum = 0.0
+        var sumSquares = 0.0
+        for (pixel in colors) {
+            val r = (pixel shr 16) and 0xff
+            val g = (pixel shr 8) and 0xff
+            val b = pixel and 0xff
+            val luminance = 0.299 * r + 0.587 * g + 0.114 * b
+            sum += luminance
+            sumSquares += luminance * luminance
+        }
+        val mean = sum / colors.size
+        val variance = sumSquares / colors.size - mean * mean
+        val policy = ruleConfigManager.harnessPolicy().virtualSpace
+        return BlackFrameCheck(
+            isBlack = mean <= policy.blackFrameMeanThreshold &&
+                variance <= policy.blackFrameVarianceThreshold,
+            mean = mean,
+            variance = variance
+        )
+    }
+
     override fun checkBlackFrame(pngBytes: ByteArray): VirtualSpaceFrameInspector.BlackFrameCheck {
         val bitmap = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
             ?: return VirtualSpaceFrameInspector.BlackFrameCheck(isBlack = false, mean = 255.0, variance = 0.0)

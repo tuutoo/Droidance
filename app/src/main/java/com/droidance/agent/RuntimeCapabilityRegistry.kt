@@ -180,7 +180,9 @@ class RuntimeCapabilityRegistry @Inject constructor(
             return
         }
         if (rootConnection.currentMethod == DeviceConnectionMethod.ROOT) {
-            if (rootConnection.rootReady) ensureResidentChannel()
+            if (!com.droidance.core.device.agent.device.RuntimeProcessRole.isOwner) {
+                if (rootConnection.rootReady || rootConnection.reconnectIfSelected()) ensureResidentChannel()
+            }
             return
         }
         if (rootConnection.currentMethod == DeviceConnectionMethod.NETWORK) {

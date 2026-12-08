@@ -25,27 +25,57 @@ object VisionFrameScaler {
         val scale: Float,
         val physicalWidth: Int,
         val physicalHeight: Int,
-        val byteCount: Int
+        val byteCount: Int,
+        val jpegBytes: ByteArray? = null
     ) {
         val modelSize: Pair<Int, Int> get() = width to height
         val physicalSize: Pair<Int, Int> get() = physicalWidth to physicalHeight
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is ScaledFrame) return false
+            return base64Jpeg == other.base64Jpeg &&
+                width == other.width &&
+                height == other.height &&
+                scale == other.scale &&
+                physicalWidth == other.physicalWidth &&
+                physicalHeight == other.physicalHeight &&
+                byteCount == other.byteCount
+        }
+
+        override fun hashCode(): Int {
+            var result = base64Jpeg.hashCode()
+            result = 31 * result + width
+            result = 31 * result + height
+            result = 31 * result + scale.hashCode()
+            result = 31 * result + physicalWidth
+            result = 31 * result + physicalHeight
+            result = 31 * result + byteCount
+            return result
+        }
     }
 
     fun scale(bytes: ByteArray, config: Config): ScaledFrame? {
         return try {
-            val original = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-            val physicalWidth = original.width
-            val physicalHeight = original.height
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val physicalWidth = bounds.outWidth
+            val physicalHeight = bounds.outHeight
+            if (physicalWidth <= 0 || physicalHeight <= 0) return null
             val scale = computeScale(physicalWidth, physicalHeight, config)
             val (targetWidth, targetHeight) = targetSize(physicalWidth, physicalHeight, scale)
-            val scaled = if (targetWidth == physicalWidth && targetHeight == physicalHeight) {
-                original
+            val decodeOptions = BitmapFactory.Options().apply {
+                inSampleSize = computeInSampleSize(physicalWidth, physicalHeight, targetWidth, targetHeight)
+            }
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions) ?: return null
+            val scaled = if (decoded.width == targetWidth && decoded.height == targetHeight) {
+                decoded
             } else {
-                Bitmap.createScaledBitmap(original, targetWidth, targetHeight, true).also {
-                    original.recycle()
+                Bitmap.createScaledBitmap(decoded, targetWidth, targetHeight, true).also {
+                    decoded.recycle()
                 }
             }
-            val output = ByteArrayOutputStream()
+            val output = ByteArrayOutputStream(65536)
             scaled.compress(
                 Bitmap.CompressFormat.JPEG,
                 config.jpegQuality.coerceIn(1, 100),
@@ -60,11 +90,23 @@ object VisionFrameScaler {
                 scale = scale,
                 physicalWidth = physicalWidth,
                 physicalHeight = physicalHeight,
-                byteCount = jpeg.size
+                byteCount = jpeg.size,
+                jpegBytes = jpeg
             )
         } catch (_: Exception) {
             null
         }
+    }
+
+    /** Largest power-of-two subsampling factor that never undershoots the target dimensions. */
+    fun computeInSampleSize(physicalWidth: Int, physicalHeight: Int, targetWidth: Int, targetHeight: Int): Int {
+        if (physicalWidth <= 0 || physicalHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) return 1
+        var sampleSize = 1
+        while (physicalWidth / (sampleSize * 2) >= targetWidth &&
+            physicalHeight / (sampleSize * 2) >= targetHeight) {
+            sampleSize *= 2
+        }
+        return sampleSize
     }
 
     fun computeScale(width: Int, height: Int, config: Config): Float {

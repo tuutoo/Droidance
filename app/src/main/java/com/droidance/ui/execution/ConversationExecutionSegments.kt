@@ -111,7 +111,8 @@ fun AgentThreadReadModel.segmentPresentations(timing: LiveTaskTiming?): List<Tur
                 it.executionStatus != ToolExecutionStatus.NOT_EXECUTED &&
                 it.technicalName !in setOf("done", "present_result_card") },
             androidActivated = hasExecutionIntent(turn.turnId),
-            terminalStatus = turn.terminalStatus.takeIf { segment.isCurrent }
+            terminalStatus = turn.terminalStatus.takeIf { segment.isCurrent },
+            terminalDiagnosticCode = turn.terminalDiagnosticCode.takeIf { segment.isCurrent }
         )
     }
 }

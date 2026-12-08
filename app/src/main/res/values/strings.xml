@@ -15,7 +15,7 @@
     <string name="composer_model_unavailable">The selected model is unavailable. Choose another model.</string>
     <string name="model_not_configured">No model is configured. Add a model and its API key in AI model configuration.</string>
     <string name="composer_picker_close">Close picker</string>
-    <string name="execution_interrupted_result">The task ended because the app was interrupted and did not complete all requirements. Existing results and execution records were retained; the last action may not have been verified.</string>
+    <string name="execution_interrupted_result">The background runtime restarted and this task stopped here. Existing results and execution records were retained; the last action may not have been verified.</string>
     <string name="app_name">Droidance</string>
     <string name="common_back">Back</string>
     <string name="common_cancel">Cancel</string>
@@ -717,6 +717,9 @@
     <string name="skill_assessment_failed">This trial failed</string>
     <string name="skill_assessment_unknown">Result not confirmed for this trial</string>
     <string name="execution_internal_error">The task was interrupted by an internal error. Please try again.</string>
+    <string name="runtime_unavailable_error">Device runtime is disconnected. Reconnect the device and try again.</string>
+    <string name="skill_library_loading">Loading skills</string>
+    <string name="skill_library_reconnect">Reconnect device to load saved skills</string>
     <string name="workspace_deliverable_title">Task report</string>
     <string name="workspace_deliverable_close">Close</string>
     <string name="workspace_deliverable_unavailable">This report is unavailable or has not been delivered.</string>

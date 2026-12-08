@@ -15,7 +15,7 @@
     <string name="composer_model_unavailable">所选模型暂不可用，请重新选择模型。</string>
     <string name="model_not_configured">尚未配置模型。请先在“AI 模型配置”中添加模型和 API 密钥。</string>
     <string name="composer_picker_close">收起选择</string>
-    <string name="execution_interrupted_result">任务因应用中断而结束，未完成全部要求。已有结果和执行记录已保留；最后一步的实际效果可能尚未确认。</string>
+    <string name="execution_interrupted_result">后台运行进程已重启，本次任务在此中止。已有结果和执行记录已保留；最后一步的实际效果可能尚未确认。</string>
     <string name="app_name">Droidance</string>
     <string name="common_back">返回</string>
     <string name="common_cancel">取消</string>
@@ -716,6 +716,9 @@
     <string name="skill_assessment_failed">该次试用失败</string>
     <string name="skill_assessment_unknown">该次试用结果未确认</string>
     <string name="execution_internal_error">任务因内部错误中断，请重试。</string>
+    <string name="runtime_unavailable_error">设备后台服务未连接，请先在“连接设备”中重新连接后再试。</string>
+    <string name="skill_library_loading">正在加载技能</string>
+    <string name="skill_library_reconnect">重新连接设备以加载已保存技能</string>
     <string name="workspace_deliverable_title">任务报告</string>
     <string name="workspace_deliverable_close">关闭</string>
     <string name="workspace_deliverable_unavailable">报告不存在或尚未交付。</string>

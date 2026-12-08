@@ -19,14 +19,21 @@ class TaskSourceContext(private val feedbackKey: String) {
     val candidateToolName: String? get() = candidate?.name
     var protocolRepair: Boolean = false
         private set
+    var deliveredRounds: Int = 0
+        private set
 
     fun begin(call: ToolCall, result: String, protocolRepair: Boolean = false) {
         candidate = call
         feedback = result
         this.protocolRepair = protocolRepair
+        deliveredRounds = 0
     }
 
-    fun reset() { candidate = null; feedback = ""; protocolRepair = false }
+    fun recordDeliveredRound() {
+        if (active) deliveredRounds++
+    }
+
+    fun reset() { candidate = null; feedback = ""; protocolRepair = false; deliveredRounds = 0 }
 
     /** A rejected format is an incident, not a mandatory future operation. */
     fun resolvedBy(result: com.droidance.core.agent.event.ToolExecutionResult): Boolean =

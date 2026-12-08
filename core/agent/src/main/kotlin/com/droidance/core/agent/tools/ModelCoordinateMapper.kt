@@ -41,7 +41,22 @@ class ModelCoordinateMapper(
      */
     fun mapToPhysical(x: Int, y: Int): MappingResult {
         val model = modelSize
-            ?: return MappingResult.Valid(toPhysical(x, y))
+        if (model == null) {
+            if (x < 0 || y < 0) {
+                return MappingResult.Invalid(
+                    ToolProtocolResult.notExecuted(
+                        code = "COORDINATE_OUT_OF_RANGE",
+                        retryable = true,
+                        details = buildJsonObject {
+                            put("x", JsonPrimitive(x))
+                            put("y", JsonPrimitive(y))
+                            put("allowed_min", JsonPrimitive(0))
+                        }
+                    )
+                )
+            }
+            return MappingResult.Valid(toPhysical(x, y))
+        }
         if (x in 0..NORMALIZED_MAX && y in 0..NORMALIZED_MAX) {
             return MappingResult.Valid(toPhysical(x, y))
         }
@@ -110,11 +125,23 @@ class ModelCoordinateMapper(
         if (size == null) {
             return Bounds(rawLeft, rawTop, rawRight, rawBottom)
         }
+        val maxWidth = size.first.coerceAtLeast(0)
+        val maxHeight = size.second.coerceAtLeast(0)
+        val clampedLeft = rawLeft.coerceIn(0, (maxWidth - 1).coerceAtLeast(0))
+        val clampedTop = rawTop.coerceIn(0, (maxHeight - 1).coerceAtLeast(0))
+        var clampedRight = rawRight.coerceIn(0, maxWidth)
+        var clampedBottom = rawBottom.coerceIn(0, maxHeight)
+        if (left < right && maxWidth > 0 && clampedRight <= clampedLeft) {
+            clampedRight = (clampedLeft + 1).coerceAtMost(maxWidth)
+        }
+        if (top < bottom && maxHeight > 0 && clampedBottom <= clampedTop) {
+            clampedBottom = (clampedTop + 1).coerceAtMost(maxHeight)
+        }
         return Bounds(
-            left = rawLeft.coerceIn(0, (size.first - 1).coerceAtLeast(0)),
-            top = rawTop.coerceIn(0, (size.second - 1).coerceAtLeast(0)),
-            right = rawRight.coerceIn(0, size.first.coerceAtLeast(0)),
-            bottom = rawBottom.coerceIn(0, size.second.coerceAtLeast(0))
+            left = clampedLeft,
+            top = clampedTop,
+            right = clampedRight,
+            bottom = clampedBottom
         )
     }
 

@@ -56,6 +56,22 @@ internal interface AgentEventDao {
     @Query("SELECT * FROM agent_events WHERE thread_id = :threadId ORDER BY sequence")
     suspend fun eventsForThread(threadId: String): List<AgentEventEntity>
 
+    @Query("SELECT MAX(sequence) FROM agent_events WHERE thread_id = :threadId")
+    suspend fun maxSequenceForThread(threadId: String): Long?
+
+    @Query("SELECT * FROM agent_events WHERE thread_id = :threadId AND sequence > :afterSequence ORDER BY sequence")
+    suspend fun eventsForThreadAfter(threadId: String, afterSequence: Long): List<AgentEventEntity>
+
+    @Query(
+        """
+        SELECT * FROM agent_events
+        WHERE thread_id = :threadId
+          AND event_kind IN ('USER_MESSAGE', 'USER_STEER', 'ASSISTANT_MESSAGE', 'SYSTEM_NOTICE')
+        ORDER BY sequence
+        """
+    )
+    suspend fun messageEventsForThread(threadId: String): List<AgentEventEntity>
+
     @Query("DELETE FROM agent_events WHERE thread_id = :threadId")
     suspend fun deleteEventsForThread(threadId: String): Int
 
@@ -126,6 +142,11 @@ internal interface AgentEventDao {
           AND NOT EXISTS (
               SELECT 1 FROM agent_events AS terminal
               WHERE terminal.turn_terminal_key = started.turn_id
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_events AS tombstoned
+              WHERE tombstoned.thread_id = started.thread_id
+                AND tombstoned.event_kind = 'THREAD_TOMBSTONED'
           )
         ORDER BY started.sequence
         """

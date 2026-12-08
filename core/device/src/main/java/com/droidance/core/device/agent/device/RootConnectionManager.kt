@@ -40,6 +40,7 @@ class RootConnectionManager @Inject constructor(@ApplicationContext context: Con
         private set
     @Volatile private var candidateMethod: DeviceConnectionMethod? = null
     @Volatile private var shellIdentity = SHELL_IDENTITY
+    private var lastAutoAuthorizeAtMs: Long = Long.MIN_VALUE
 
     val effectiveMethod: DeviceConnectionMethod get() = candidateMethod ?: currentMethod
     val useRoot: Boolean get() = rootReady && effectiveMethod == DeviceConnectionMethod.ROOT
@@ -57,8 +58,22 @@ class RootConnectionManager @Inject constructor(@ApplicationContext context: Con
         rootReady = lines.size == 6 && lines[0] == "0" && lines[1] == "2000" && lines[2] == "2000" &&
             lines[3].split(' ').any { it == "3003" } && lines[4].toLongOrNull(16) == 0L &&
             lines[5].toLongOrNull(16) == 0L
-        if (rootReady) shellIdentity = identity
+        if (rootReady) {
+            shellIdentity = identity
+            lastAutoAuthorizeAtMs = Long.MIN_VALUE
+        }
         return rootReady
+    }
+
+    /** Retry authorization for an already-selected root transport with a cooldown to avoid prompt loops. */
+    @Synchronized fun reconnectIfSelected(nowMs: Long = System.nanoTime() / 1_000_000L): Boolean {
+        if (effectiveMethod != DeviceConnectionMethod.ROOT) return false
+        if (rootReady) return true
+        if (lastAutoAuthorizeAtMs != Long.MIN_VALUE && nowMs - lastAutoAuthorizeAtMs < AUTO_REAUTH_COOLDOWN_MS) {
+            return false
+        }
+        lastAutoAuthorizeAtMs = nowMs
+        return authorize()
     }
 
     fun beginCandidate(method: DeviceConnectionMethod) { candidateMethod = method }
@@ -75,6 +90,7 @@ class RootConnectionManager @Inject constructor(@ApplicationContext context: Con
         val marker = "__DROIDANCE_ROOT_${System.nanoTime()}__"
         val script = "$command\nprintf '\\n$marker\\n'\nexit 0"
         val output = runSu("$shellIdentity 2000 -c ${quote(script)}", timeoutMs)
+        if (output == "[ROOT_TIMEOUT]") return output
         val markerIndex = output.lastIndexOf(marker)
         if (output.startsWith("[ROOT_") || markerIndex < 0) {
             rootReady = false
@@ -137,6 +153,7 @@ class RootConnectionManager @Inject constructor(@ApplicationContext context: Con
         const val SHELL_IDENTITY = "su -g 2000 -G 1004 -G 1007 -G 1011 -G 1015 -G 1028 " +
             "-G 1078 -G 1079 -G 3001 -G 3002 -G 3003 -G 3006 -G 3009 -G 3011 -G 3012"
         const val AUTH_TIMEOUT_MS = 30_000L
+        const val AUTO_REAUTH_COOLDOWN_MS = 60_000L
         const val MAX_OUTPUT_CHARS = 128_000
         const val TAIL_OUTPUT_CHARS = 4_096
     }

@@ -26,8 +26,20 @@ class SkillEngine @Inject constructor(
 ) {
     @Synchronized
     fun loadAllSkills(): List<SkillInfo> = (fileManager.listFiles("skills") + fileManager.listFiles("skill-drafts"))
-        .distinct().flatMap { id -> listOfNotNull(loadSkill(id), loadSkill(id, true)) }
+        .distinct().flatMap { id -> listOfNotNull(loadSkillSafely(id, false), loadSkillSafely(id, true)) }
         .sortedWith(compareBy<SkillInfo> { it.name.lowercase() }.thenBy { it.isDraft })
+
+    private fun loadSkillSafely(id: String, draft: Boolean): SkillInfo? = try {
+        loadSkill(id, draft)
+    } catch (error: Exception) {
+        if (isSkillPackageFormatError(error)) null else throw error
+    }
+
+    private fun isSkillPackageFormatError(error: Throwable): Boolean =
+        error is IllegalArgumentException ||
+            error is org.snakeyaml.engine.v2.exceptions.YamlEngineException ||
+            error is kotlinx.serialization.SerializationException ||
+            (error is IllegalStateException && error.message?.startsWith("SKILL_") == true)
 
     @Synchronized
     fun loadSkillCatalog(): List<SkillInfo> = loadCatalog("skills", false)

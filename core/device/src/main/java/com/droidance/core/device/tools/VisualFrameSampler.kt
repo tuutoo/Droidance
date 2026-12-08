@@ -102,9 +102,20 @@ class VisualFrameSampler(
                 while (motionWindow.size > motionTransitions && capturedAt - motionStarts.elementAt(1) >= minStableMs) {
                     motionWindow.removeFirst(); motionStarts.removeFirst()
                 }
-                val unionSize = current.pixels.indices.count { i -> motionWindow.any { it[i] } }
-                lastMotionUnionFraction = unionSize.toDouble() / current.pixels.size
-                lastMotionUnionPpm = unionSize.toLong() * 1_000_000 / current.pixels.size
+                var unionSize = 0
+                val pixelCount = current.pixels.size
+                for (i in 0 until pixelCount) {
+                    var moved = false
+                    for (entry in motionWindow) {
+                        if (entry[i]) {
+                            moved = true
+                            break
+                        }
+                    }
+                    if (moved) unionSize++
+                }
+                lastMotionUnionFraction = unionSize.toDouble() / pixelCount
+                lastMotionUnionPpm = unionSize.toLong() * 1_000_000 / pixelCount
             } else if (current == null || previous == null || current.pixels.size != previous.pixels.size) {
                 motionWindow.clear()
                 motionStarts.clear()

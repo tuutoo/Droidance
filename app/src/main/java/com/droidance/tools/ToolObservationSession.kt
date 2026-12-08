@@ -401,8 +401,10 @@ internal class ToolObservationSession(
     ): MotionDecision {
         val foreground = lease.foregroundComponent ?: return MotionDecision(false, emptyMap())
         val now = SystemClock.elapsedRealtime()
-        val frames = (surfaceHistory(execution, foreground, reference, now - policy.preActionStableHistoryWindowMs)
-            .map { it.capturedAtElapsedMs to it.reference.colors } + (lease.decisionCapturedAtElapsedMs to reference.colors))
+        val history = surfaceHistory(execution, foreground, reference, now - policy.preActionStableHistoryWindowMs)
+            .map { it.capturedAtElapsedMs to it.reference.colors }
+        val includesDecision = history.any { it.first == lease.decisionCapturedAtElapsedMs }
+        val frames = (if (includesDecision) history else history + (lease.decisionCapturedAtElapsedMs to reference.colors))
             .sortedBy { it.first }
         val span = frames.last().first - frames.first().first
         if (frames.size < 3 || span < policy.preActionStableHistoryMinSpanMs) {
@@ -614,7 +616,9 @@ internal class ToolObservationSession(
             nativeImagePng = nativeFrame.pngBytes.takeIf { includeImage },
             nativeFrameSha256 = if (includeImage) nativeFrame.sha256 else null,
             nativeVisualFingerprint = if (includeImage) nativeFrame.visualFingerprint else null,
-            foregroundComponent = nativeFrame.foregroundComponent
+            foregroundComponent = nativeFrame.foregroundComponent,
+            modelImageBytes = if (includeImage) frame?.jpegBytes else null,
+            nativeChangeSignature = if (includeImage) nativeFrame.changeSignature else null
         )
         if (frame != null) {
             val kb = frame.byteCount / 1024
@@ -648,7 +652,9 @@ internal class ToolObservationSession(
             nativeImagePng = frame.nativeImagePng,
             nativeFrameSha256 = frame.nativeFrameSha256,
             nativeVisualFingerprint = frame.nativeVisualFingerprint,
-            foregroundComponent = frame.foregroundComponent
+            foregroundComponent = frame.foregroundComponent,
+            modelImageBytes = frame.modelImageBytes,
+            nativeChangeSignature = frame.nativeChangeSignature
         )
     }
 
@@ -771,7 +777,8 @@ internal class ToolObservationSession(
         val frame = reusablePostActionFrame ?: return null
         reusablePostActionFrame = null
         val maxAgeMs = postActionReusableFrameTtlMs()
-        val ageMs = System.currentTimeMillis() - frame.capturedAtMs
+        val ageMs = frame.capturedAtElapsedMs?.let { SystemClock.elapsedRealtime() - it }
+            ?: (System.currentTimeMillis() - frame.capturedAtMs)
         return frame.takeIf { it.displayId == displayId && ageMs in 0..maxAgeMs }
     }
 

@@ -14,15 +14,20 @@ import java.util.List;
 final class SidecarDisplayContent {
     private SidecarDisplayContent() {}
 
+    private static volatile Method cachedRootTasksQuery;
+
     /** Android 11 exposes the same inventory as StackInfo; the field readers below accept both. */
     static List<?> rootTasks(int displayId) throws ReflectiveOperationException {
         Object manager = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null);
-        Class<?> managerClass = Class.forName("android.app.IActivityTaskManager");
-        Method query;
-        try {
-            query = managerClass.getMethod("getAllRootTaskInfosOnDisplay", int.class);
-        } catch (NoSuchMethodException stackInventory) {
-            query = managerClass.getMethod("getAllStackInfosOnDisplay", int.class);
+        Method query = cachedRootTasksQuery;
+        if (query == null) {
+            Class<?> managerClass = Class.forName("android.app.IActivityTaskManager");
+            try {
+                query = managerClass.getMethod("getAllRootTaskInfosOnDisplay", int.class);
+            } catch (NoSuchMethodException stackInventory) {
+                query = managerClass.getMethod("getAllStackInfosOnDisplay", int.class);
+            }
+            cachedRootTasksQuery = query;
         }
         return (List<?>) query.invoke(manager, displayId);
     }

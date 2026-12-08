@@ -1256,6 +1256,14 @@ internal suspend fun TaskTurnSession.runToolRound(modelRound: ModelRoundOutput):
                 observationRecoveryDirective?.let(messages::remove)
                 observationRecoveryDirective = null
                 observationReplanContext.reset()
+            } else if (!recordRecoveryPending && !observationReplanContext.protocolRepair &&
+                observationReplanContext.deliveredRounds > 0) {
+                // Once the focused recovery round was delivered and the next tool call settled without
+                // re-triggering REPLAN/RECORD/PROTOCOL_REPAIR, return to cached history instead of
+                // keeping isolated projection active across consecutive rounds.
+                observationRecoveryDirective?.let(messages::remove)
+                observationRecoveryDirective = null
+                observationReplanContext.reset()
             } else if (!recordRecoveryPending && toolSucceeded && selectedCall?.contract?.binding == ToolBinding.DEVICE_BOUND &&
                 selectedCall.contract.effect == ToolEffect.STATE_CHANGING &&
                 !UnifiedDeviceToolProtocol.isObservationOnlyAction(tc.name, tc.arguments)) {

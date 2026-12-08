@@ -819,6 +819,7 @@ class LLMRouter(
             reasoningEffort = reasoningEffort
         ).let { ReasoningRequestPolicy.apply(it, reasoningEffort, reasoningParameter, forceDefaultReasoning) }
             .let { OpenRouterPromptCache.apply(it, endpointUrl, messages) }
+            .let { ResponsesPromptCacheKey.applyForChatCompletions(it, endpointUrl, coroutineContext[ModelDiagnosticScope]) }
             .let { ToolResponseRequirement.apply(it, coroutineContext[ToolResponseRequirement] != null) }
 
         val requestBuilder = Request.Builder()

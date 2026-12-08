@@ -54,18 +54,209 @@ object AgentEventReadModelProjector {
             fail("EMPTY_STREAM", null, "Cannot project an empty AgentEvent stream")
         }
         validateEnvelopeStream(events)
-        return MutableProjection(events.first().threadId, events.toList())
+        return MutableProjection(events.first().threadId)
             .apply { events.forEach(::accept) }
             .finish()
     }
 
-    private class MutableProjection(
-        private val threadId: String,
-        private val sourceEvents: List<AgentEventEnvelope>
+    /**
+     * Stateful incremental projection for one thread. Validates and applies only new suffix
+     * events while preserving bit-for-bit identical ReadModel output to full [project] replay.
+     */
+    class ThreadProjectionSession internal constructor(val threadId: String) {
+        private val eventIds = mutableSetOf<String>()
+        private val idempotencyKeys = mutableSetOf<String>()
+        private val projection = MutableProjection(threadId)
+        private var cached: AgentThreadReadModel? = null
+        var lastSequence: Long = 0L
+            private set
+
+        fun snapshot(): AgentThreadReadModel? = cached
+
+        fun advance(newEvents: List<AgentEventEnvelope>): AgentThreadReadModel {
+            if (newEvents.isEmpty()) {
+                return cached ?: fail("EMPTY_STREAM", null, "Cannot project an empty AgentEvent stream")
+            }
+            val isFirstBatch = lastSequence == 0L
+            var seq = lastSequence
+            val batchEventIds = mutableSetOf<String>()
+            val batchIdempotencyKeys = mutableSetOf<String>()
+            newEvents.forEach { event ->
+                validateSingleEnvelope(
+                    event = event,
+                    expectedThreadId = threadId,
+                    previousSequence = seq,
+                    seenEventIds = eventIds,
+                    batchEventIds = batchEventIds,
+                    seenIdempotencyKeys = idempotencyKeys,
+                    batchIdempotencyKeys = batchIdempotencyKeys
+                )
+                seq = event.sequence
+            }
+            if (isFirstBatch && newEvents.first().eventKind != AgentEventKind.THREAD_CREATED) {
+                fail("MISSING_THREAD_PREFIX", newEvents.first(), "ThreadCreated must be the first Thread event")
+            }
+            eventIds.addAll(batchEventIds)
+            idempotencyKeys.addAll(batchIdempotencyKeys)
+            newEvents.forEach(projection::accept)
+            lastSequence = seq
+            return projection.finish().also { cached = it }
+        }
+    }
+
+    fun newSession(threadId: String): ThreadProjectionSession = ThreadProjectionSession(threadId)
+
+    /**
+     * Single source of truth for model-session activation invariants shared by write stores
+     * and the strict replay projector.
+     */
+    fun validateModelSessionActivation(
+        turnEvents: List<AgentEventEnvelope>,
+        eventKind: AgentEventKind,
+        payload: ModelSessionActivatedEventPayload
     ) {
+        val turnStart = turnEvents.singleOrNull { it.eventKind == AgentEventKind.TURN_STARTED }
+            ?: throw AgentEventConflictException("Turn has no unique durable start")
+        val started = runCatching {
+            json.decodeFromString(TurnStartedEventPayload.serializer(), turnStart.payloadJson)
+        }.getOrElse { error ->
+            throw AgentEventConflictException("Turn start payload is invalid", error)
+        }
+        if (turnEvents.any {
+                it.eventKind == AgentEventKind.MODEL_SESSION_ACTIVATED ||
+                    it.eventKind == AgentEventKind.MODEL_LOCAL_SESSION_ACTIVATED
+            }
+        ) {
+            throw AgentEventConflictException("A Turn can activate its model session only once")
+        }
+        if (turnEvents.any { it.eventKind == AgentEventKind.EXECUTION_ATTEMPT_CREATED }) {
+            throw AgentEventConflictException("Model session activation must precede device execution")
+        }
+        val phaseA = started.modelSessionIdentity
+        val phaseB = payload.modelSessionIdentity
+        if (phaseB.threadId != turnStart.threadId ||
+            phaseB.providerId != phaseA.providerId ||
+            phaseB.transportKind != phaseA.transportKind ||
+            phaseB.transportConfigHash != phaseA.transportConfigHash ||
+            phaseB.authScopeHash != phaseA.authScopeHash ||
+            phaseB.modelId != phaseA.modelId ||
+            payload.providerConfigSnapshotRef != started.providerConfigSnapshotRef
+        ) {
+            throw AgentEventConflictException("Model session activation must retain its Turn Provider and model")
+        }
+        var currentEpoch = 0L
+        var lastRecoveryResumeSequence = 0L
+        val roundsById = linkedMapOf<String, ActivationRoundSummary>()
+        for (event in turnEvents) {
+            when (event.eventKind) {
+                AgentEventKind.MODEL_SESSION_EPOCH_ADVANCED -> {
+                    val epoch = runCatching {
+                        json.decodeFromString(ModelSessionEpochAdvancedEventPayload.serializer(), event.payloadJson)
+                    }.getOrElse { error ->
+                        throw AgentEventConflictException("Epoch boundary payload is invalid", error)
+                    }
+                    currentEpoch = epoch.currentEpoch
+                    if (epoch.reason == EpochAdvanceReason.PROCESS_RECOVERY) {
+                        lastRecoveryResumeSequence = event.sequence
+                    }
+                }
+                AgentEventKind.MODEL_ROUND_STARTED -> {
+                    val roundId = event.roundId ?: continue
+                    roundsById[roundId] = ActivationRoundSummary(startedSequence = event.sequence)
+                }
+                AgentEventKind.MODEL_ROUND_COMPLETED -> {
+                    val roundId = event.roundId ?: continue
+                    roundsById[roundId]?.completedPayload = runCatching {
+                        json.decodeFromString(ModelRoundCompletedEventPayload.serializer(), event.payloadJson)
+                    }.getOrNull()
+                }
+                AgentEventKind.ASSISTANT_MESSAGE -> {
+                    val roundId = event.roundId ?: continue
+                    val msg = runCatching {
+                        json.decodeFromString(AssistantMessageEventPayload.serializer(), event.payloadJson)
+                    }.getOrNull()
+                    if (msg?.kind == PublicMessageKind.START) {
+                        roundsById[roundId]?.openingCommitted = true
+                    }
+                }
+                else -> Unit
+            }
+        }
+        if (payload.previousEpoch != currentEpoch) {
+            throw AgentEventConflictException(
+                "Model session activation must follow current durable epoch $currentEpoch (got ${payload.previousEpoch})"
+            )
+        }
+        val priorRounds = roundsById.values.filter { it.startedSequence > lastRecoveryResumeSequence }
+        if (priorRounds.isNotEmpty() && !priorRounds.isValidZeroToolActivationSummary(eventKind)) {
+            throw AgentEventConflictException(
+                "Model session activation may follow only one completed zero-tool activation round"
+            )
+        }
+    }
+
+    /** Extracts the thread-scoped message/notice identity checked by [registerMessage]. */
+    fun extractMessageId(eventKind: AgentEventKind, payloadJson: String): String? = when (eventKind) {
+        AgentEventKind.USER_MESSAGE, AgentEventKind.USER_STEER -> runCatching {
+            json.decodeFromString(UserTextEventPayload.serializer(), payloadJson).messageId
+        }.getOrNull()
+        AgentEventKind.ASSISTANT_MESSAGE -> runCatching {
+            json.decodeFromString(AssistantMessageEventPayload.serializer(), payloadJson).messageId
+        }.getOrNull()
+        AgentEventKind.SYSTEM_NOTICE -> runCatching {
+            json.decodeFromString(SystemNoticeEventPayload.serializer(), payloadJson).noticeId
+        }.getOrNull()
+        else -> null
+    }
+
+    private class ActivationRoundSummary(
+        val startedSequence: Long,
+        var completedPayload: ModelRoundCompletedEventPayload? = null,
+        var openingCommitted: Boolean = false
+    )
+
+    private fun List<ActivationRoundSummary>.isValidZeroToolActivationSummary(kind: AgentEventKind): Boolean {
+        val ordered = sortedBy { it.startedSequence }
+        val round = ordered.lastOrNull() ?: return false
+        if (ordered.dropLast(1).any { prior ->
+                val failed = prior.completedPayload
+                failed == null || failed.finishMetadata[ZERO_TOOL_PHASE_KEY] != ZERO_TOOL_PHASE_VALUE ||
+                    failed.finishMetadata[ZERO_TOOL_DECISION_KEY] != ZeroToolRoundDecision.FAILED.wireName ||
+                    failed.publicMessageKind != null || failed.publicBlocks.isNotEmpty() ||
+                    failed.executionMode != RoundExecutionMode.NONE ||
+                    failed.followUp != RoundFollowUp.TERMINATE_PROTOCOL ||
+                    failed.terminalDiagnosticCode.isNullOrBlank() ||
+                    failed.terminalDiagnosticCode != failed.finishMetadata[ZERO_TOOL_DIAGNOSTIC_KEY]
+            }
+        ) return false
+        val completion = round.completedPayload ?: return false
+        return completion.finishMetadata[ZERO_TOOL_PHASE_KEY] == ZERO_TOOL_PHASE_VALUE &&
+            completion.finishMetadata[ZERO_TOOL_DECISION_KEY] ==
+            (if (kind == AgentEventKind.MODEL_LOCAL_SESSION_ACTIVATED)
+                ZeroToolRoundDecision.ACTIVATE_LOCAL else ZeroToolRoundDecision.ACTIVATE_ANDROID).wireName &&
+            completion.publicBlocks.isNotEmpty() &&
+            (when (completion.finishMetadata[ZERO_TOOL_OPENING_VERSION_KEY]) {
+                ZERO_TOOL_OPENING_VERSION -> completion.publicMessageKind == PublicMessageKind.START && round.openingCommitted
+                null -> completion.publicMessageKind == PublicMessageKind.FINAL &&
+                    completion.publicBlocks == listOf(
+                        if (kind == AgentEventKind.MODEL_LOCAL_SESSION_ACTIVATED)
+                            "<activate_local/>" else "<activate_android/>"
+                    )
+                else -> false
+            }) &&
+            completion.executionMode == RoundExecutionMode.NONE &&
+            completion.followUp == RoundFollowUp.COMPLETE_AFTER_RESULTS &&
+            completion.terminalDiagnosticCode == null
+    }
+
+    private class MutableProjection(
+        private val threadId: String
+    ) {
+        private val sourceEvents = mutableListOf<AgentEventEnvelope>()
+        private val sourceEventIds = mutableListOf<String>()
         private var thread: MutableThread? = null
         private val turns = linkedMapOf<String, MutableTurn>()
-        private val programEventsByTurn = sourceEvents.filter { it.eventKind == AgentEventKind.PROGRAM_EXECUTION }.groupBy { it.turnId }
+        private val programEventsByTurn = linkedMapOf<String?, MutableList<AgentEventEnvelope>>()
         private val rounds = linkedMapOf<String, MutableRound>()
         private val attempts = linkedMapOf<String, MutableAttempt>()
         private val calls = linkedMapOf<String, MutableCall>()
@@ -77,8 +268,17 @@ object AgentEventReadModelProjector {
         private val memoryContextInputs = mutableSetOf<Triple<String, Long, String?>>()
         private val latestUserInputs = mutableMapOf<String, Long>()
         private var pendingCheckpointEpoch: Pair<AgentEventEnvelope, ContextCheckpointRecord>? = null
+        private val dirtyTurns = mutableSetOf<String>()
+        private val cachedTurnModels = linkedMapOf<String, TurnReadModel>()
+        private val cachedTurnActivities = linkedMapOf<String, TurnActivityReadModel>()
 
         fun accept(event: AgentEventEnvelope) {
+            sourceEvents += event
+            sourceEventIds += event.eventId
+            event.turnId?.let { dirtyTurns += it }
+            if (event.eventKind == AgentEventKind.PROGRAM_EXECUTION) {
+                programEventsByTurn.getOrPut(event.turnId) { mutableListOf() }.add(event)
+            }
             pendingCheckpointEpoch?.let { (checkpointEvent, _) ->
                 if (event.eventKind != AgentEventKind.MODEL_SESSION_EPOCH_ADVANCED ||
                     event.threadId != checkpointEvent.threadId ||
@@ -278,39 +478,9 @@ object AgentEventReadModelProjector {
                 TurnActivationKind.LOCAL else TurnActivationKind.ANDROID
         }
 
-        private fun List<MutableRound>.isValidZeroToolActivationBoundary(kind: AgentEventKind): Boolean {
-            val ordered = sortedBy { it.started.sequence }
-            val round = ordered.lastOrNull() ?: return false
-            // Finite repair attempts are closed, silent zero-tool rounds, not activation.
-            if (ordered.dropLast(1).any { prior ->
-                val failed = prior.completedPayload
-                failed == null || failed.finishMetadata[ZERO_TOOL_PHASE_KEY] != ZERO_TOOL_PHASE_VALUE ||
-                    failed.finishMetadata[ZERO_TOOL_DECISION_KEY] != ZeroToolRoundDecision.FAILED.wireName ||
-                    failed.publicMessageKind != null || failed.publicBlocks.isNotEmpty() ||
-                    failed.executionMode != RoundExecutionMode.NONE ||
-                    failed.followUp != RoundFollowUp.TERMINATE_PROTOCOL ||
-                    failed.terminalDiagnosticCode.isNullOrBlank() ||
-                    failed.terminalDiagnosticCode != failed.finishMetadata[ZERO_TOOL_DIAGNOSTIC_KEY]
-            }) return false
-            val completion = round.completedPayload ?: return false
-            return completion.finishMetadata[ZERO_TOOL_PHASE_KEY] == ZERO_TOOL_PHASE_VALUE &&
-                completion.finishMetadata[ZERO_TOOL_DECISION_KEY] ==
-                (if (kind == AgentEventKind.MODEL_LOCAL_SESSION_ACTIVATED)
-                    ZeroToolRoundDecision.ACTIVATE_LOCAL else ZeroToolRoundDecision.ACTIVATE_ANDROID).wireName &&
-                completion.publicBlocks.isNotEmpty() &&
-                (when (completion.finishMetadata[ZERO_TOOL_OPENING_VERSION_KEY]) {
-                    ZERO_TOOL_OPENING_VERSION -> completion.publicMessageKind == PublicMessageKind.START && round.openingCommitted
-                    // Immutable pre-envelope history keeps its original FINAL boundary. Live
-                    // generation always stamps the opening version and cannot enter this path.
-                    null -> completion.publicMessageKind == PublicMessageKind.FINAL &&
-                        completion.publicBlocks == listOf(if (kind == AgentEventKind.MODEL_LOCAL_SESSION_ACTIVATED)
-                            "<activate_local/>" else "<activate_android/>")
-                    else -> false
-                }) &&
-                completion.executionMode == RoundExecutionMode.NONE &&
-                completion.followUp == RoundFollowUp.COMPLETE_AFTER_RESULTS &&
-                completion.terminalDiagnosticCode == null
-        }
+        private fun List<MutableRound>.isValidZeroToolActivationBoundary(kind: AgentEventKind): Boolean =
+            map { ActivationRoundSummary(it.started.sequence, it.completedPayload, it.openingCommitted) }
+                .isValidZeroToolActivationSummary(kind)
 
         private fun acceptUserText(event: AgentEventEnvelope, steer: Boolean) {
             val turn = requireOpenTurn(event)
@@ -853,15 +1023,40 @@ object AgentEventReadModelProjector {
             }
             val resultCards = calls.values.mapNotNull { it.toResultCard() }
                 .sortedBy(ResultCardReadModel::sequence)
-            val turnModels = turns.values.map { turn -> turn.toReadModel() }
-            val activity = turns.values.associate { turn ->
-                turn.turnId to turn.toActivity(progressByCall)
+            if (dirtyTurns.isNotEmpty() || cachedTurnModels.size != turns.size) {
+                val toRebuild = if (cachedTurnModels.size != turns.size) turns.keys else dirtyTurns
+                val attemptsByTurn = if (attempts.isEmpty()) emptyMap() else attempts.values.groupBy { it.turnId }
+                val callsByTurn = if (calls.isEmpty()) emptyMap() else calls.values.groupBy { it.turnId }
+                val roundsByTurn = if (rounds.isEmpty()) emptyMap() else rounds.values.groupBy { it.turnId }
+                val stageSequencesByTurn = mutableMapOf<String, MutableList<Long>>()
+                for (entry in conversation) {
+                    if (entry.kind == ConversationEntryKind.ASSISTANT_STAGE_RESULT && entry.turnId != null) {
+                        stageSequencesByTurn.getOrPut(entry.turnId) { mutableListOf() }.add(entry.sequence)
+                    }
+                }
+                for (tid in toRebuild) {
+                    val turn = turns[tid] ?: continue
+                    cachedTurnModels[tid] = turn.toReadModel(attemptsByTurn[tid].orEmpty())
+                    cachedTurnActivities[tid] = turn.toActivity(
+                        progressByCall = progressByCall,
+                        turnCalls = callsByTurn[tid].orEmpty(),
+                        turnRounds = roundsByTurn[tid].orEmpty(),
+                        stageSequences = stageSequencesByTurn[tid].orEmpty()
+                    )
+                }
+                dirtyTurns.clear()
+            }
+            val turnModels = turns.keys.map { checkNotNull(cachedTurnModels[it]) }
+            val activity = LinkedHashMap<String, TurnActivityReadModel>(turns.size).apply {
+                for (tid in turns.keys) {
+                    put(tid, checkNotNull(cachedTurnActivities[tid]))
+                }
             }
             val roundDetails = rounds.values.mapNotNull { it.toReadModel() }
                 .associateBy(ModelRoundDetailReadModel::roundId)
             val conversationModel = ConversationReadModel(
                 threadId = threadId,
-                entries = immutableList(conversation.sortedBy { it.sequence })
+                entries = immutableList(conversation)
             )
             return AgentThreadReadModel(
                 metadata = ThreadMetadataReadModel(
@@ -883,15 +1078,15 @@ object AgentEventReadModelProjector {
                 roundDetails = immutableMap(roundDetails),
                 completeRecord = CompleteRecordReadModel(
                     threadId = threadId,
-                    sourceEventIds = immutableList(sourceEvents.map { it.eventId }),
+                    sourceEventIds = immutableList(sourceEventIds),
                     events = immutableList(sourceEvents)
                 )
             )
         }
 
-        private fun MutableTurn.toReadModel(): TurnReadModel {
-            val activeAttempt = attempts.values
-                .filter { it.turnId == turnId && it.state !in terminalAttemptStates }
+        private fun MutableTurn.toReadModel(turnAttempts: List<MutableAttempt>): TurnReadModel {
+            val activeAttempt = turnAttempts
+                .filter { it.state !in terminalAttemptStates }
                 .maxByOrNull { it.event.sequence }
             return TurnReadModel(
                 threadId = threadId,
@@ -904,15 +1099,19 @@ object AgentEventReadModelProjector {
                 terminalStatus = completion?.second?.status,
                 startedAt = event.occurredAt,
                 completedAt = completion?.first?.occurredAt,
-                activationKind = activationKind
+                activationKind = activationKind,
+                terminalDiagnosticCode = completion?.second?.diagnosticCode
             )
         }
 
         private fun MutableTurn.toActivity(
-            progressByCall: Map<String, List<String>>
+            progressByCall: Map<String, List<String>>,
+            turnCalls: List<MutableCall>,
+            turnRounds: List<MutableRound>,
+            stageSequences: List<Long>
         ): TurnActivityReadModel {
-            val callsByRound = calls.values.filter { it.turnId == turnId }.groupBy { it.roundId }
-            val roundTimings = rounds.values.filter { it.turnId == turnId }.associate { round ->
+            val callsByRound = turnCalls.groupBy { it.roundId }
+            val roundTimings = turnRounds.associate { round ->
                 val roundCalls = callsByRound[round.roundId].orEmpty()
                 val settledAt = round.completed?.occurredAt?.takeIf {
                     roundCalls.all { it.finished != null || it.rejected != null }
@@ -927,8 +1126,8 @@ object AgentEventReadModelProjector {
                     finishedAt = settledAt ?: completion?.first?.occurredAt
                 )
             }
-            val toolEntries = calls.values
-                .filter { it.turnId == turnId && (it.started != null || it.rejected != null) }
+            val toolEntries = turnCalls
+                .filter { it.started != null || it.rejected != null }
                 .map { call -> call.toActivity(progressByCall[call.callId].orEmpty()) }
             val lifecycleEntries = lifecycleByTurn[turnId].orEmpty()
             val hasUserIntervention = lifecycleEntries.any {
@@ -950,11 +1149,7 @@ object AgentEventReadModelProjector {
             val visiblePending = toolEntries
                 .filter { it.visible && it.state == ToolActivityState.PENDING }
                 .maxByOrNull { it.sequence }
-            val stageSequences = conversation.filter {
-                it.turnId == turnId && it.kind == ConversationEntryKind.ASSISTANT_STAGE_RESULT
-            }.map { it.sequence }
-            val progressHistory = rounds.values
-                .filter { it.turnId == turnId }
+            val progressHistory = turnRounds
                 .mapNotNull { round -> round.progress?.let { (event, progress) ->
                     PublicProgressReadModel(event.eventId, event.sequence, joinPublicBlocks(progress.publicBlocks),
                         listOf(round.roundId))
@@ -1280,40 +1475,62 @@ object AgentEventReadModelProjector {
             lifecycleByTurn.getOrPut(turnId) { mutableListOf() }
     }
 
+    private fun validateSingleEnvelope(
+        event: AgentEventEnvelope,
+        expectedThreadId: String,
+        previousSequence: Long,
+        seenEventIds: Set<String>,
+        batchEventIds: MutableSet<String>,
+        seenIdempotencyKeys: Set<String>,
+        batchIdempotencyKeys: MutableSet<String>
+    ) {
+        if (event.schemaVersion != AGENT_EVENT_SCHEMA_VERSION) {
+            fail("UNSUPPORTED_SCHEMA", event, "Unsupported AgentEvent schemaVersion")
+        }
+        if (event.eventId.isBlank() || event.eventId in seenEventIds || !batchEventIds.add(event.eventId)) {
+            fail("DUPLICATE_EVENT_ID", event, "eventId must be non-blank and globally unique")
+        }
+        if (event.idempotencyKey.isBlank() || event.idempotencyKey in seenIdempotencyKeys ||
+            !batchIdempotencyKeys.add(event.idempotencyKey)
+        ) {
+            fail("DUPLICATE_IDEMPOTENCY_KEY", event, "idempotencyKey must be non-blank and unique")
+        }
+        if (event.sequence <= previousSequence) {
+            fail("NON_MONOTONIC_SEQUENCE", event, "Input sequence must be strictly increasing")
+        }
+        if (event.sequence <= 0L || event.occurredAt < 0L) {
+            fail("INVALID_EVENT_CLOCK", event, "Event sequence/time cannot be negative")
+        }
+        if (event.threadId.isBlank() || event.threadId != expectedThreadId) {
+            fail("MULTIPLE_THREADS", event, "A Thread projection accepts exactly one threadId")
+        }
+        validateScope(event)
+        val canonical = try {
+            canonicalizeJson(event.payloadJson)
+        } catch (error: IllegalArgumentException) {
+            fail("INVALID_PAYLOAD_JSON", event, "Event payload must be valid JSON", error)
+        }
+        if (canonical != event.payloadJson || sha256Hex(canonical) != event.payloadHash) {
+            fail("PAYLOAD_INTEGRITY_FAILURE", event, "Event payload canonical form/hash is invalid")
+        }
+    }
+
     private fun validateEnvelopeStream(events: List<AgentEventEnvelope>) {
         val threadId = events.first().threadId
         val eventIds = mutableSetOf<String>()
         val idempotencyKeys = mutableSetOf<String>()
         var previousSequence = 0L
         events.forEach { event ->
-            if (event.schemaVersion != AGENT_EVENT_SCHEMA_VERSION) {
-                fail("UNSUPPORTED_SCHEMA", event, "Unsupported AgentEvent schemaVersion")
-            }
-            if (event.eventId.isBlank() || !eventIds.add(event.eventId)) {
-                fail("DUPLICATE_EVENT_ID", event, "eventId must be non-blank and globally unique")
-            }
-            if (event.idempotencyKey.isBlank() || !idempotencyKeys.add(event.idempotencyKey)) {
-                fail("DUPLICATE_IDEMPOTENCY_KEY", event, "idempotencyKey must be non-blank and unique")
-            }
-            if (event.sequence <= previousSequence) {
-                fail("NON_MONOTONIC_SEQUENCE", event, "Input sequence must be strictly increasing")
-            }
-            if (event.sequence <= 0L || event.occurredAt < 0L) {
-                fail("INVALID_EVENT_CLOCK", event, "Event sequence/time cannot be negative")
-            }
+            validateSingleEnvelope(
+                event = event,
+                expectedThreadId = threadId,
+                previousSequence = previousSequence,
+                seenEventIds = emptySet(),
+                batchEventIds = eventIds,
+                seenIdempotencyKeys = emptySet(),
+                batchIdempotencyKeys = idempotencyKeys
+            )
             previousSequence = event.sequence
-            if (event.threadId.isBlank() || event.threadId != threadId) {
-                fail("MULTIPLE_THREADS", event, "A Thread projection accepts exactly one threadId")
-            }
-            validateScope(event)
-            val canonical = try {
-                canonicalizeJson(event.payloadJson)
-            } catch (error: IllegalArgumentException) {
-                fail("INVALID_PAYLOAD_JSON", event, "Event payload must be valid JSON", error)
-            }
-            if (canonical != event.payloadJson || sha256Hex(canonical) != event.payloadHash) {
-                fail("PAYLOAD_INTEGRITY_FAILURE", event, "Event payload canonical form/hash is invalid")
-            }
         }
         if (events.first().eventKind != AgentEventKind.THREAD_CREATED) {
             fail("MISSING_THREAD_PREFIX", events.first(), "ThreadCreated must be the first Thread event")

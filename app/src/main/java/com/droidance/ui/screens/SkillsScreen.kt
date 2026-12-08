@@ -42,12 +42,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.droidance.ui.viewmodel.RecorderViewModel
+import com.droidance.ui.viewmodel.SkillsLoadStatus
 import com.droidance.ui.viewmodel.SkillsViewModel
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SkillsScreen(
     onNavigateBack: () -> Unit = {},
+    onConnectDevice: () -> Unit = {},
     onAuthorSkill: (String) -> Unit,
     onSelectSkill: (SkillInfo) -> Unit,
     initialSelectedSkillKey: String? = null,
@@ -55,6 +57,7 @@ fun SkillsScreen(
     recorderViewModel: RecorderViewModel = hiltViewModel()
 ) {
     val skills by viewModel.skills.collectAsStateWithLifecycle()
+    val loadStatus by viewModel.loadStatus.collectAsStateWithLifecycle()
     val editing by viewModel.editing.collectAsStateWithLifecycle()
     val message by viewModel.operationMessage.collectAsStateWithLifecycle()
     val failure by viewModel.operationFailure.collectAsStateWithLifecycle()
@@ -187,12 +190,37 @@ fun SkillsScreen(
                 }
             }
             if (userSkills.isEmpty()) item {
-                SettingsGroup(stringResource(R.string.skill_library_count, 0)) {
-                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Icon(DroidanceIcons.Sparkles, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(stringResource(R.string.skill_library_empty), style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                when (loadStatus) {
+                    SkillsLoadStatus.LOADING -> SettingsCardGroup {
+                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text(stringResource(R.string.skill_library_loading), style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    SkillsLoadStatus.UNAVAILABLE -> SettingsCardGroup {
+                        Row(
+                            Modifier.fillMaxWidth().clickable(onClick = onConnectDevice).padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                stringResource(R.string.skill_library_reconnect),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(DroidanceIcons.ChevronRight, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                    SkillsLoadStatus.READY -> SettingsGroup(stringResource(R.string.skill_library_count, 0)) {
+                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Icon(DroidanceIcons.Sparkles, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(stringResource(R.string.skill_library_empty), style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
                 }
             }

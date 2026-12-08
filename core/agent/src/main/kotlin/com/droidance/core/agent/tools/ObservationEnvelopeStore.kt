@@ -33,7 +33,11 @@ data class ObservationEnvelope(
     val nativeFrameSha256: String? = null,
     val nativeVisualFingerprint: Long? = null,
     /** Foreground activity or window the frame was captured on; identifies the surface, not its content. */
-    val foregroundComponent: String? = null
+    val foregroundComponent: String? = null,
+    /** Pre-encoded model JPEG bytes retained to avoid Base64 round-trips in the model round. */
+    val modelImageBytes: ByteArray? = null,
+    /** Pre-computed luminance signature paired with [nativeVisualFingerprint] from one decode pass. */
+    val nativeChangeSignature: com.droidance.core.agent.ScreenChangeSignature? = null
 )
 
 class ObservationEnvelopeStore {
@@ -102,7 +106,9 @@ class ObservationEnvelopeStore {
         nativeImagePng: ByteArray? = null,
         nativeFrameSha256: String? = null,
         nativeVisualFingerprint: Long? = null,
-        foregroundComponent: String? = null
+        foregroundComponent: String? = null,
+        modelImageBytes: ByteArray? = null,
+        nativeChangeSignature: com.droidance.core.agent.ScreenChangeSignature? = null
     ): Boolean {
         if ((imageBase64.isNullOrBlank() && readableText.isNullOrBlank() && screenText.isNullOrBlank()) ||
             token != latestToken || token.generation != generation
@@ -131,7 +137,9 @@ class ObservationEnvelopeStore {
             nativeImagePng = nativeImagePng?.copyOf(),
             nativeFrameSha256 = nativeFrameSha256.takeIf { nativeImagePng != null },
             nativeVisualFingerprint = nativeVisualFingerprint.takeIf { nativeImagePng != null },
-            foregroundComponent = foregroundComponent
+            foregroundComponent = foregroundComponent,
+            modelImageBytes = modelImageBytes?.copyOf(),
+            nativeChangeSignature = nativeChangeSignature.takeIf { nativeImagePng != null }
         )
         return true
     }

@@ -83,7 +83,8 @@ data class TurnReadModel(
     val terminalStatus: String?,
     val startedAt: Long,
     val completedAt: Long?,
-    val activationKind: TurnActivationKind = TurnActivationKind.DIRECT
+    val activationKind: TurnActivationKind = TurnActivationKind.DIRECT,
+    val terminalDiagnosticCode: String? = null
 )
 
 enum class ConversationEntryKind {

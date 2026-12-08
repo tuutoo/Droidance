@@ -99,6 +99,7 @@ class RuntimeProcessClient @Inject constructor(
                 val metrics = context.resources.displayMetrics
                 if (!bridge.get().ensureResidentChannel(metrics.widthPixels, metrics.heightPixels,
                         metrics.densityDpi, com.droidance.core.agent.device.RuntimeMode.STANDARD)) {
+                    _connectionState.value = RuntimeConnectionState.UNAVAILABLE
                     throw RuntimeUnavailableException()
                 }
                 RuntimeStorageSnapshot.installationId(context)
@@ -107,7 +108,13 @@ class RuntimeProcessClient @Inject constructor(
                     bridge.get().startAgentRuntime(context.packageName, RuntimeStorageSnapshot.installationId(context), storage) { sidecar ->
                         foreground.isInForeground && RuntimeDriverBinderReceiver.requestFromApp(context, sidecar)
                     }
-                } catch (error: android.os.RemoteException) { throw RuntimeUnavailableException(error) }
+                } catch (error: android.os.RemoteException) {
+                    _connectionState.value = RuntimeConnectionState.UNAVAILABLE
+                    throw RuntimeUnavailableException(error)
+                } catch (error: RuntimeUnavailableException) {
+                    _connectionState.value = RuntimeConnectionState.UNAVAILABLE
+                    throw error
+                }
                 finally { storage.close() }
                 owner.asBinder().linkToDeath({
                     synchronized(connectionLock) { if (connection?.asBinder() == owner.asBinder()) {

@@ -640,15 +640,16 @@ public final class VirtualSpaceSidecarService extends IVirtualSpaceSidecar.Stub 
     @Override
     public String getForegroundComponent(int targetDisplayId) {
         if (!acceptsDisplay(targetDisplayId)) return null;
-        String dump = shellStdout("dumpsys window displays");
-        String component = DisplayForegroundParser.parse(dump, targetDisplayId);
-        if (component != null) return component;
-        // A vendor dump format must not cost the frame: the task inventory names the same window.
-        try { return SidecarDisplayContent.topComponent(SidecarDisplayContent.rootTasks(targetDisplayId)); }
-        catch (Exception unavailable) {
-            Log.w("FramePipeline", "Foreground query unavailable: " + safeMessage(unavailable));
-            return null;
+        // Querying ActivityTaskManager over Binder avoids a ~150-250ms shell dumpsys per frame;
+        // fall back to dumpsys only when the task inventory is empty or unavailable on this build.
+        try {
+            String component = SidecarDisplayContent.topComponent(SidecarDisplayContent.rootTasks(targetDisplayId));
+            if (component != null) return component;
+        } catch (Exception unavailable) {
+            Log.w("FramePipeline", "Direct foreground query unavailable: " + safeMessage(unavailable));
         }
+        String dump = shellStdout("dumpsys window displays");
+        return DisplayForegroundParser.parse(dump, targetDisplayId);
     }
 
     @Override
@@ -800,6 +801,9 @@ public final class VirtualSpaceSidecarService extends IVirtualSpaceSidecar.Stub 
         }
     }
 
+    /** Hardware downscale factor for 64x64 stability sampling (40x+ less GPU->CPU copy than 1.0f). */
+    private static final float SAMPLE_FRAME_SCALE = 0.15f;
+
     @Override
     public Bundle sampleFrame(int targetDisplayId) {
         if (!acceptsDisplay(targetDisplayId)) return null;
@@ -807,15 +811,27 @@ public final class VirtualSpaceSidecarService extends IVirtualSpaceSidecar.Stub 
         // A static display need not publish another asynchronous preview Image.
         Bitmap bitmap = null;
         try {
-            bitmap = captureDisplayBitmap(targetDisplayId);
+            bitmap = captureDisplayBitmap(targetDisplayId, SAMPLE_FRAME_SCALE);
             int side = 64, width = bitmap.getWidth(), height = bitmap.getHeight();
+            if (width < side || height < side) {
+                bitmap.recycle();
+                bitmap = captureDisplayBitmap(targetDisplayId, 1.0f);
+                width = bitmap.getWidth();
+                height = bitmap.getHeight();
+            }
+            int[] allPixels = new int[width * height];
+            bitmap.getPixels(allPixels, 0, width, 0, 0, width, height);
             byte[] pixels = new byte[side * side];
-            for (int y = 0; y < side; y++) for (int x = 0; x < side; x++) {
-                int px = Math.min(width - 1, (2 * x + 1) * width / (2 * side));
+            for (int y = 0; y < side; y++) {
                 int py = Math.min(height - 1, (2 * y + 1) * height / (2 * side));
-                int color = bitmap.getPixel(px, py);
-                pixels[y * side + x] = (byte) ((77 * ((color >> 16) & 255) +
-                        150 * ((color >> 8) & 255) + 29 * (color & 255)) >> 8);
+                int rowOffset = py * width;
+                int outOffset = y * side;
+                for (int x = 0; x < side; x++) {
+                    int px = Math.min(width - 1, (2 * x + 1) * width / (2 * side));
+                    int color = allPixels[rowOffset + px];
+                    pixels[outOffset + x] = (byte) ((77 * ((color >> 16) & 255) +
+                            150 * ((color >> 8) & 255) + 29 * (color & 255)) >> 8);
+                }
             }
             Bundle result = new Bundle();
             result.putByteArray("pixels", pixels);
@@ -868,16 +884,20 @@ public final class VirtualSpaceSidecarService extends IVirtualSpaceSidecar.Stub 
             int[] coordinates = new int[colors.length * 2];
             int width = bitmap.getWidth(), height = bitmap.getHeight();
             try {
-                for (int row = 0; row < sampleSide; row++) for (int col = 0; col < sampleSide; col++) {
-                    int i = row * sampleSide + col;
-                    int nx = (2 * col + 1) * 1000 / (2 * sampleSide);
+                int[] rowPixels = new int[width];
+                for (int row = 0; row < sampleSide; row++) {
                     int ny = (2 * row + 1) * 1000 / (2 * sampleSide);
-                    int x = Math.min(width - 1, Math.round(nx * width / 1000f));
                     int y = Math.min(height - 1, Math.round(ny * height / 1000f));
-                    coordinates[2*i] = x; coordinates[2*i+1] = y;
-                    colors[i] = bitmap.getPixel(x, y);
+                    bitmap.getPixels(rowPixels, 0, width, 0, y, width, 1);
+                    for (int col = 0; col < sampleSide; col++) {
+                        int i = row * sampleSide + col;
+                        int nx = (2 * col + 1) * 1000 / (2 * sampleSide);
+                        int x = Math.min(width - 1, Math.round(nx * width / 1000f));
+                        coordinates[2*i] = x; coordinates[2*i+1] = y;
+                        colors[i] = rowPixels[x];
+                    }
                 }
-                ByteArrayOutputStream output = new ByteArrayOutputStream();
+                ByteArrayOutputStream output = new ByteArrayOutputStream(131072);
                 if (!bitmap.compress(Bitmap.CompressFormat.JPEG, FRESH_FRAME_JPEG_QUALITY, output)) return null;
                 encodedFrame = output.toByteArray();
             } finally { bitmap.recycle(); }
@@ -1288,17 +1308,24 @@ public final class VirtualSpaceSidecarService extends IVirtualSpaceSidecar.Stub 
         try {
             Bitmap bitmap = captureDisplayBitmap(targetDisplayId);
             try {
+                int width = bitmap.getWidth(), height = bitmap.getHeight();
                 int[] colors = new int[coordinates.length / 2];
+                int[] rowPixels = new int[width];
+                int cachedRowY = -1;
                 for (int i = 0; i < colors.length; i++) {
                     int x = coordinates[2*i], y = coordinates[2*i+1];
-                    if (x < 0 || y < 0 || x >= bitmap.getWidth() || y >= bitmap.getHeight()) return null;
-                    colors[i] = bitmap.getPixel(x, y);
+                    if (x < 0 || y < 0 || x >= width || y >= height) return null;
+                    if (y != cachedRowY) {
+                        bitmap.getPixels(rowPixels, 0, width, 0, y, width, 1);
+                        cachedRowY = y;
+                    }
+                    colors[i] = rowPixels[x];
                 }
                 Display after = manager.getDisplay(targetDisplayId);
                 if (after == null || after.getRotation() != rotation || !acceptsDisplay(targetDisplayId)) return null;
                 Bundle result = new Bundle();
                 result.putIntArray("colors", colors);
-                result.putInt("width", bitmap.getWidth()); result.putInt("height", bitmap.getHeight());
+                result.putInt("width", width); result.putInt("height", height);
                 result.putInt("displayId", targetDisplayId); result.putInt("rotation", rotation * 90);
                 result.putLong("capturedAtMs", wall); result.putLong("capturedElapsedMs", elapsed);
                 return result;
@@ -1306,16 +1333,77 @@ public final class VirtualSpaceSidecarService extends IVirtualSpaceSidecar.Stub 
         } catch (Throwable error) { fail("captureFreshSample failed: " + safeMessage(error)); return null; }
     }
 
+    /** Cached reflection handles for Android 14+ ScreenCapture to avoid per-frame lookup overhead. */
+    private static final class ComposedCaptureHandles {
+        final IBinder windowBinder;
+        final Object windowManager;
+        final Method captureDisplay;
+        final java.lang.reflect.Constructor<?> argsBuilderCtor;
+        final Method argsBuild;
+        final Method argsSetFrameScale;
+        final Class<?> listenerClass;
+        final Method getHardwareBuffer;
+
+        private ComposedCaptureHandles() throws Exception {
+            Class<?> serviceManagerClass = Class.forName("android.os.ServiceManager");
+            Method getService = serviceManagerClass.getDeclaredMethod("getService", String.class);
+            IBinder binder = (IBinder) getService.invoke(null, Context.WINDOW_SERVICE);
+            if (binder == null) throw new IllegalStateException("window service unavailable");
+            this.windowBinder = binder;
+            Class<?> windowManagerStubClass = Class.forName("android.view.IWindowManager$Stub");
+            this.windowManager = windowManagerStubClass
+                    .getDeclaredMethod("asInterface", IBinder.class)
+                    .invoke(null, binder);
+            Class<?> windowManagerClass = Class.forName("android.view.IWindowManager");
+            Class<?> captureArgsClass = Class.forName("android.window.ScreenCapture$CaptureArgs");
+            Class<?> captureArgsBuilderClass = Class.forName("android.window.ScreenCapture$CaptureArgs$Builder");
+            this.listenerClass = Class.forName("android.window.ScreenCapture$ScreenCaptureListener");
+            this.argsBuilderCtor = captureArgsBuilderClass.getDeclaredConstructor();
+            this.argsBuild = captureArgsBuilderClass.getMethod("build");
+            Method setScale = null;
+            try { setScale = captureArgsBuilderClass.getMethod("setFrameScale", float.class); }
+            catch (NoSuchMethodException ignored) {}
+            this.argsSetFrameScale = setScale;
+            this.captureDisplay = windowManagerClass.getMethod(
+                    "captureDisplay", int.class, captureArgsClass, listenerClass);
+            Class<?> bufferClass = Class.forName("android.window.ScreenCapture$ScreenshotHardwareBuffer");
+            this.getHardwareBuffer = bufferClass.getMethod("getHardwareBuffer");
+        }
+    }
+
+    private static volatile ComposedCaptureHandles cachedCaptureHandles;
+
+    private static ComposedCaptureHandles resolveCaptureHandles() throws Exception {
+        ComposedCaptureHandles handles = cachedCaptureHandles;
+        if (handles != null && handles.windowBinder.isBinderAlive()) return handles;
+        synchronized (ComposedCaptureHandles.class) {
+            handles = cachedCaptureHandles;
+            if (handles != null && handles.windowBinder.isBinderAlive()) return handles;
+            handles = new ComposedCaptureHandles();
+            cachedCaptureHandles = handles;
+            return handles;
+        }
+    }
+
     /**
      * WindowManager can capture on demand from Android 14. Earlier releases and vendor variants
      * read the display's own stream instead; its newest frame stays current on a static screen.
      */
     private Bitmap captureDisplayBitmap(int targetDisplayId) throws Exception {
+        return captureDisplayBitmap(targetDisplayId, 1.0f);
+    }
+
+    private Bitmap captureDisplayBitmap(int targetDisplayId, float frameScale) throws Exception {
         try {
-            return captureComposedBitmap(targetDisplayId);
+            return captureComposedBitmap(targetDisplayId, frameScale);
         } catch (InterruptedException interrupted) {
             throw interrupted;
         } catch (Exception unavailable) {
+            if (frameScale < 1.0f) {
+                try { return captureComposedBitmap(targetDisplayId, 1.0f); }
+                catch (InterruptedException interrupted) { throw interrupted; }
+                catch (Exception ignored) {}
+            }
             Log.w("FramePipeline", "WindowManager capture unavailable: " + deepestCauseMessage(unavailable));
             return captureStreamBitmap();
         }
@@ -1328,25 +1416,13 @@ public final class VirtualSpaceSidecarService extends IVirtualSpaceSidecar.Stub 
         }
     }
 
-    private Bitmap captureComposedBitmap(int targetDisplayId) throws Exception {
-        Class<?> serviceManagerClass = Class.forName("android.os.ServiceManager");
-        Method getService = serviceManagerClass.getDeclaredMethod("getService", String.class);
-        IBinder windowBinder = (IBinder) getService.invoke(null, Context.WINDOW_SERVICE);
-        if (windowBinder == null) {
-            throw new IllegalStateException("window service unavailable");
+    private Bitmap captureComposedBitmap(int targetDisplayId, float frameScale) throws Exception {
+        ComposedCaptureHandles handles = resolveCaptureHandles();
+        Object captureArgsBuilder = handles.argsBuilderCtor.newInstance();
+        if (frameScale > 0f && frameScale < 1.0f && handles.argsSetFrameScale != null) {
+            handles.argsSetFrameScale.invoke(captureArgsBuilder, frameScale);
         }
-
-        Class<?> windowManagerStubClass = Class.forName("android.view.IWindowManager$Stub");
-        Object windowManager = windowManagerStubClass
-                .getDeclaredMethod("asInterface", IBinder.class)
-                .invoke(null, windowBinder);
-        Class<?> windowManagerClass = Class.forName("android.view.IWindowManager");
-        Class<?> captureArgsClass = Class.forName("android.window.ScreenCapture$CaptureArgs");
-        Class<?> captureArgsBuilderClass = Class.forName("android.window.ScreenCapture$CaptureArgs$Builder");
-        Class<?> listenerClass = Class.forName("android.window.ScreenCapture$ScreenCaptureListener");
-
-        Object captureArgsBuilder = captureArgsBuilderClass.getDeclaredConstructor().newInstance();
-        Object captureArgs = captureArgsBuilderClass.getMethod("build").invoke(captureArgsBuilder);
+        Object captureArgs = handles.argsBuild.invoke(captureArgsBuilder);
         CountDownLatch callbackReceived = new CountDownLatch(1);
         AtomicReference<Object> screenshotRef = new AtomicReference<>();
         AtomicInteger captureStatus = new AtomicInteger(Integer.MIN_VALUE);
@@ -1355,14 +1431,9 @@ public final class VirtualSpaceSidecarService extends IVirtualSpaceSidecar.Stub 
             captureStatus.set(statusCode);
             callbackReceived.countDown();
         };
-        Object listener = SidecarPlatformCompat.newCaptureListener(listenerClass, callback);
+        Object listener = SidecarPlatformCompat.newCaptureListener(handles.listenerClass, callback);
 
-        Method captureDisplay = windowManagerClass.getMethod(
-                "captureDisplay",
-                int.class,
-                captureArgsClass,
-                listenerClass);
-        captureDisplay.invoke(windowManager, targetDisplayId, captureArgs, listener);
+        handles.captureDisplay.invoke(handles.windowManager, targetDisplayId, captureArgs, listener);
         if (!callbackReceived.await(MAIN_DIRECT_CAPTURE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
             throw new IllegalStateException("WindowManager capture callback timeout");
         }
@@ -1371,9 +1442,7 @@ public final class VirtualSpaceSidecarService extends IVirtualSpaceSidecar.Stub 
         }
 
         Object screenshot = screenshotRef.get();
-        HardwareBuffer hardwareBuffer = (HardwareBuffer) screenshot.getClass()
-                .getMethod("getHardwareBuffer")
-                .invoke(screenshot);
+        HardwareBuffer hardwareBuffer = (HardwareBuffer) handles.getHardwareBuffer.invoke(screenshot);
         if (hardwareBuffer == null) {
             throw new IllegalStateException("WindowManager capture returned null HardwareBuffer");
         }

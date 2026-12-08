@@ -200,6 +200,9 @@ object ScreenActionBatchPlanner {
         } catch (invalid: InvalidActionArgument) {
             return rejected(invalid.message.orEmpty())
         }
+        if (!policy.enabled && primitives.size > 1) {
+            return rejected("batching is disabled by harness policy")
+        }
         val mapped = primitives.mapIndexed { index, (label, action) ->
             val type = checkNotNull(action.string("op"))
             if (type == "type_text" && "clear" !in action) {
@@ -210,6 +213,10 @@ object ScreenActionBatchPlanner {
             } catch (invalid: InvalidActionArgument) {
                 return rejected("action[$index] op=$label " + invalid.message)
             }
+        }
+        val captureCount = mapped.count { it.operation == ScreenBatchOperation.SCREENSHOT }
+        if (captureCount > policy.maxCaptureImages) {
+            return rejected("batch requests $captureCount captures; max_capture_images=${policy.maxCaptureImages}")
         }
         val bound = mapped.mapIndexed { index, action ->
             if (action.operation == ScreenBatchOperation.TYPE_TEXT && action.targetId == null &&
@@ -454,11 +461,11 @@ object ScreenActionBatchPlanner {
             if (region != null) {
                 listOf("startX", "endX").firstOrNull { checkNotNull(action.int(it)) !in region.left..region.right }?.let {
                     invalid("$it=${action.int(it)} is outside region left..right ${region.left}..${region.right}; " +
-                        "drag endpoints must stay inside region")
+                        "drag endpoints must stay inside region, or omit region for a single drag")
                 }
                 listOf("startY", "endY").firstOrNull { checkNotNull(action.int(it)) !in region.top..region.bottom }?.let {
                     invalid("$it=${action.int(it)} is outside region top..bottom ${region.top}..${region.bottom}; " +
-                        "drag endpoints must stay inside region")
+                        "drag endpoints must stay inside region, or omit region for a single drag")
                 }
             }
             val operation = when (type) {

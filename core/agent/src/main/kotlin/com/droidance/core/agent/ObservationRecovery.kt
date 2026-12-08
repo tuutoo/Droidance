@@ -233,8 +233,10 @@ class ObservationRecovery(private val policy: ObservationRecoveryPolicy) {
         if (n < 4) return 0 to 0
         for (p in listOf(2, 3)) {
             if (n < p * 2) continue
-            val periodElementsDistinct = (0 until p - 1).all { offset ->
-                !isSimilar(transitions[n - 1 - offset].fingerprint, transitions[n - 1 - offset - 1].fingerprint)
+            val periodElementsDistinct = (0 until p).all { i ->
+                (i + 1 until p).all { j ->
+                    !isSimilar(transitions[n - 1 - i].fingerprint, transitions[n - 1 - j].fingerprint)
+                }
             }
             if (!periodElementsDistinct) continue
 

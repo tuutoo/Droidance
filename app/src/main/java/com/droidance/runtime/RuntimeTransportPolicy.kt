@@ -4,7 +4,6 @@ package com.droidance.runtime
 
 import com.droidance.config.RuleConfigManager
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 
 @Serializable
 internal data class RuntimeTransportPolicy(
@@ -26,7 +25,7 @@ internal data class RuntimeTransportPolicy(
         require(maxBufferedChunks > 0 && maxBufferedChars > 0 && resultBatchChunks in 1..maxBufferedChunks)
     }
     companion object {
-        fun read(rules: RuleConfigManager): RuntimeTransportPolicy = Json.decodeFromString(
-            rules.readMarkdownSection("runtime_process.md", "transport_policy"))
+        fun read(rules: RuleConfigManager): RuntimeTransportPolicy =
+            rules.readJsonDocument("runtime_transport.json", serializer())
     }
 }

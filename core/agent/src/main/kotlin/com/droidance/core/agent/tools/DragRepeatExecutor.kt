@@ -20,7 +20,12 @@ class DragRepeatExecutor(
 ) {
     data class Frame(val signature: ScreenChangeSignature, val surface: String, val stable: Boolean)
 
-    suspend fun execute(arguments: String, repeat: Int): ToolExecutionResult {
+    suspend fun execute(
+        arguments: String,
+        repeat: Int,
+        initialBefore: Frame? = null,
+        onSettledFrame: (Frame) -> Unit = {}
+    ): ToolExecutionResult {
         require(repeat > 0)
         var attempted = 0
         var delivered = 0
@@ -50,7 +55,7 @@ class DragRepeatExecutor(
             return finish(base.copy(actionEvidence = last?.actionEvidence ?: base.actionEvidence), reason)
         }
         try {
-            var before = capture() ?: return stop("DRAG_REPEAT_OBSERVATION_UNAVAILABLE", "observation_unavailable")
+            var before = initialBefore ?: capture() ?: return stop("DRAG_REPEAT_OBSERVATION_UNAVAILABLE", "observation_unavailable")
             if (!before.stable) return stop("DRAG_REPEAT_UNSETTLED", "unsettled_before_drag")
             for (index in 1..repeat) {
                 coroutineContext.ensureActive()
@@ -69,10 +74,18 @@ class DragRepeatExecutor(
                 val after = capture() ?: return stop("DRAG_REPEAT_OBSERVATION_UNAVAILABLE", "observation_unavailable")
                 if (after.surface != before.surface) return stop("DRAG_REPEAT_SURFACE_CHANGED", "surface_changed")
                 if (!after.stable) return stop("DRAG_REPEAT_UNSETTLED", "unsettled_after_drag")
+                onSettledFrame(after)
                 val moved = GestureEffect.changed(arguments, before.signature, after.signature)
                     ?: return stop("DRAG_REPEAT_OBSERVATION_UNAVAILABLE", "incomparable_frames")
-                if (!moved) return finish(ToolProtocolResult.failed("DRAG_REPEAT_NO_CHANGE", true)
-                    .copy(actionEvidence = result.actionEvidence), "no_change_at_$index")
+                if (!moved) {
+                    val effect = GestureEffect.describeNoChange(arguments)
+                    val failed = ToolProtocolResult.failed("DRAG_REPEAT_NO_CHANGE", true)
+                        .copy(actionEvidence = result.actionEvidence)
+                    return finish(
+                        if (effect != null) failed.copy(outputText = "$effect\n${failed.outputText}") else failed,
+                        "no_change_at_$index"
+                    )
+                }
                 changed++
                 onProgress(summary("observed"))
                 before = after

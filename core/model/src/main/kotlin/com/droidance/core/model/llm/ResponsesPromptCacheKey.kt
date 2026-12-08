@@ -21,9 +21,29 @@ object ResponsesPromptCacheKey {
         return uri.scheme == "https" && (host == "api.openai.com" || host.endsWith(".volces.com"))
     }
 
+    fun supportsChatCompletions(endpoint: String): Boolean {
+        val uri = runCatching { URI(endpoint) }.getOrNull() ?: return false
+        return uri.scheme == "https" && uri.host == "api.openai.com"
+    }
+
     fun apply(request: JsonObject, endpoint: String, scope: ModelDiagnosticScope?): JsonObject {
         if (scope == null || "prompt_cache_key" in request || !supports(endpoint)) return request
         val prefix = listOf("model", "instructions", "tools").joinToString("\u001f") { request[it]?.toString().orEmpty() }
+        return withDigestKey(request, prefix)
+    }
+
+    fun applyForChatCompletions(request: JsonObject, endpoint: String, scope: ModelDiagnosticScope?): JsonObject {
+        if (scope == null || "prompt_cache_key" in request || !supportsChatCompletions(endpoint)) return request
+        val system = (request["messages"] as? kotlinx.serialization.json.JsonArray)
+            ?.firstOrNull()
+            ?.toString()
+            .orEmpty()
+        val prefix = listOf(request["model"]?.toString().orEmpty(), system, request["tools"]?.toString().orEmpty())
+            .joinToString("\u001f")
+        return withDigestKey(request, prefix)
+    }
+
+    private fun withDigestKey(request: JsonObject, prefix: String): JsonObject {
         val digest = MessageDigest.getInstance("SHA-256").digest(prefix.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
         return JsonObject(request + ("prompt_cache_key" to JsonPrimitive("droidance-$digest")))

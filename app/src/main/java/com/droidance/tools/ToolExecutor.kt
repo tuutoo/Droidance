@@ -759,8 +759,8 @@ class ToolExecutor @Inject constructor(
         stalledGesture = null
         val after = deviceBackend.lastScreenFrame()?.takeIf { before != null && it !== before && it.displayId == before.displayId }
             ?: return null
-        val beforeSignature = screenChangeSignature(checkNotNull(before).pngBytes) ?: return null
-        val afterSignature = screenChangeSignature(after.pngBytes) ?: return null
+        val beforeSignature = checkNotNull(before).let { it.changeSignature ?: screenChangeSignature(it.pngBytes) } ?: return null
+        val afterSignature = (after.changeSignature ?: screenChangeSignature(after.pngBytes)) ?: return null
         val still = com.droidance.core.agent.tools.GestureEffect.still(arguments, beforeSignature, afterSignature) ?: return null
         executionContextStore.current()?.executionId?.let { stalledGesture = it to still }
         return com.droidance.core.agent.tools.GestureEffect.describe(still)
@@ -774,7 +774,7 @@ class ToolExecutor @Inject constructor(
     private fun stalledGestureRepeat(arguments: String, current: com.droidance.core.device.tools.DeviceScreenFrame): ToolExecutionResult? {
         val (executionId, still) = stalledGesture ?: return null
         if (executionId != executionContextStore.current()?.executionId) return null
-        val signature = screenChangeSignature(current.pngBytes) ?: return null
+        val signature = (current.changeSignature ?: screenChangeSignature(current.pngBytes)) ?: return null
         if (!com.droidance.core.agent.tools.GestureEffect.repeats(still, arguments, signature)) return null
         return ToolProtocolResult.notExecuted("GESTURE_AT_END", retryable = true, details = buildJsonObject {
             put("finger_direction", JsonPrimitive(still.fingerDirection))
@@ -1312,8 +1312,13 @@ class ToolExecutor @Inject constructor(
         return readiness.copy(elapsedMs = SystemClock.elapsedRealtime() - started)
     }
 
-    private suspend fun executeRepeatedDrag(arguments: String, touchInput: TouchInputService,
-                                          region: ModelCoordinateMapper.Bounds? = null): ToolExecutionResult {
+    private suspend fun executeRepeatedDrag(
+        arguments: String,
+        touchInput: TouchInputService,
+        region: ModelCoordinateMapper.Bounds? = null,
+        initialBefore: DragRepeatExecutor.Frame? = null,
+        onSettledFrame: (DragRepeatExecutor.Frame) -> Unit = {}
+    ): ToolExecutionResult {
         val action = runCatching { Json.parseToJsonElement(arguments).jsonObject }.getOrNull()
             ?: return ToolProtocolResult.invalidArguments()
         val repeat = if ("repeat" in action) (action["repeat"] as? JsonPrimitive)
@@ -1328,6 +1333,7 @@ class ToolExecutor @Inject constructor(
         val comparison = JsonObject(mapOf("actions" to JsonArray(listOf(
             JsonObject(action + ("op" to JsonPrimitive("drag"))))))).toString()
         stalledGesture = null
+        var firstDrag = true
         return DragRepeatExecutor(
             capture = {
                 var readiness: VisualFrameSampler.Result? = null
@@ -1335,7 +1341,7 @@ class ToolExecutor @Inject constructor(
                     onReadiness = { readiness = it }, actionEndedAtElapsedMs = progress?.lastActionEndedAtElapsedMs)
                 val frame = deviceBackend.lastScreenFrame()
                 val component = observation.semanticState?.foregroundActivityOrWindow
-                val signature = frame?.let { screenChangeSignature(it.pngBytes) }
+                val signature = frame?.let { it.changeSignature ?: screenChangeSignature(it.pngBytes) }
                 if (executionContextStore.current() != execution ||
                     displaySnapshotResolver.capture(execution.displayId) != geometry ||
                     observation.backendSessionId != execution.backendSessionId || observation.displayId != execution.displayId ||
@@ -1350,10 +1356,13 @@ class ToolExecutor @Inject constructor(
                 }
             },
             drag = {
-                // The baseline capture can take time. Recheck a declared control immediately before
-                // dispatch as well, without adopting that runtime frame as new model grounding.
-                val check = region?.let { observationSession.checkPreActionObservation(
-                    execution, usePendingTarget = false, targetRegion = it) }
+                // Only recheck the declared control when a baseline capture had to run before the
+                // first drag; when initialBefore reuses an already-verified frame, the batch check
+                // ran immediately before dispatch.
+                val needsRecheck = firstDrag && initialBefore == null
+                firstDrag = false
+                val check = if (needsRecheck) region?.let { observationSession.checkPreActionObservation(
+                    execution, usePendingTarget = false, targetRegion = it) } else null
                 (check?.rejection ?: touchInput.path(primitive, drag = true, observeAfter = false)).let {
                     it.copy(metrics = it.metrics + check?.metrics.orEmpty())
                 }.also {
@@ -1361,7 +1370,7 @@ class ToolExecutor @Inject constructor(
                 }
             },
             onProgress = { progress?.updateAttemptOutput(it) }
-        ).execute(comparison, repeat)
+        ).execute(comparison, repeat, initialBefore = initialBefore, onSettledFrame = onSettledFrame)
     }
 
     private suspend fun executeScreenActionBatch(
@@ -1387,6 +1396,7 @@ class ToolExecutor @Inject constructor(
         var focusReadiness: com.droidance.core.device.agent.device.InputFocusReadiness? = null
         var previousOperation: ScreenBatchOperation? = null
         var previousAction: MappedScreenAction? = null
+        var lastSettledDragFrame: DragRepeatExecutor.Frame? = null
         var visitTarget: ObservationPixelReference? = null
         var focusActionIndex: Int? = null
         val batchMetrics = mutableMapOf<String, Long>()
@@ -1505,7 +1515,34 @@ class ToolExecutor @Inject constructor(
                                 touchInput.click(click.arguments, observeAfter = false)
                             }
                             ScreenBatchOperation.SWIPE -> touchInput.swipe(payload, observeAfter = false)
-                            ScreenBatchOperation.DRAG -> executeRepeatedDrag(payload, touchInput, mappedAction.gestureRegion)
+                            ScreenBatchOperation.DRAG -> {
+                                val decision = observationSession.decisionObservation
+                                val decisionComponent = decision?.foregroundComponent
+                                val decisionSignature = decision?.nativeChangeSignature
+                                val initialBefore = when {
+                                    previousOperation == ScreenBatchOperation.DRAG -> lastSettledDragFrame?.takeIf { it.stable }
+                                    previousOperation == null && decision != null &&
+                                        decision.executionId == execution.executionId &&
+                                        decision.backendSessionId == execution.backendSessionId &&
+                                        decision.displayId == execution.displayId &&
+                                        decision.rotationDegrees == geometry.rotationDegrees &&
+                                        !decisionComponent.isNullOrBlank() &&
+                                        decisionSignature != null ->
+                                        DragRepeatExecutor.Frame(
+                                            decisionSignature,
+                                            "${decision.backendSessionId}:${decision.displayId}:$decisionComponent",
+                                            stable = true
+                                        )
+                                    else -> null
+                                }
+                                executeRepeatedDrag(
+                                    payload,
+                                    touchInput,
+                                    mappedAction.gestureRegion,
+                                    initialBefore = initialBefore,
+                                    onSettledFrame = { lastSettledDragFrame = it }
+                                )
+                            }
                             ScreenBatchOperation.PATH -> touchInput.path(payload, drag = false, observeAfter = false)
                             ScreenBatchOperation.TYPE_TEXT -> if (usesFocus &&
                                 (focusTarget == null || focusActionIndex != mappedAction.focusFrom)) {
@@ -1547,7 +1584,7 @@ class ToolExecutor @Inject constructor(
                                         mappedAction.actionIndex, frame.capturedAtMs, execution.executionId,
                                         execution.backendSessionId, execution.displayId, geometry.rotationDegrees,
                                         frame.pngBytes, prepared.physicalWidth, prepared.physicalHeight,
-                                        modelImageBytes = android.util.Base64.decode(prepared.base64Jpeg, android.util.Base64.DEFAULT)
+                                        modelImageBytes = prepared.jpegBytes
                                     ).let { captured ->
                                         if (captured.isVerifiedSuccess) {
                                             if (mappedAction.capturesVisitTarget) visitTarget = frame.pixelReference
@@ -1588,6 +1625,7 @@ class ToolExecutor @Inject constructor(
                     actionResult.executionStatus != ToolExecutionStatus.NOT_EXECUTED) {
                     progress?.lastActionEndedAtElapsedMs = SystemClock.elapsedRealtime()
                     if (operation != ScreenBatchOperation.DRAG) {
+                        lastSettledDragFrame = null
                         progress?.finalObservation = null
                         progress?.finalObservationWaitSatisfied = false
                     }

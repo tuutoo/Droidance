@@ -20,6 +20,7 @@ interface VirtualSpaceFrameInspector {
     fun sidecarCaptureTimeoutMs(): Long
     fun emptyFrameFailure(): String
     fun checkBlackFrame(pngBytes: ByteArray): BlackFrameCheck
+    fun checkBlackFrameColors(colors: IntArray): BlackFrameCheck? = null
 
     companion object {
         const val EMPTY_FRAME_MARKER = "[VIRTUAL_SPACE_FRAME_EMPTY]"

@@ -100,10 +100,23 @@ object GestureEffect {
     }
 
     fun describe(still: StillGesture): String =
-        "[GESTURE_EFFECT] ${still.op} moved the finger ${still.fingerDirection}, but content under it did not move: " +
+        describeNoChange(still.op, still.fingerDirection, still.oppositeDirection)
+
+    /** Describes a gesture whose dragged band did not move, naming the finger and opposite directions. */
+    fun describeNoChange(arguments: String): String? {
+        val g = gesture(arguments) ?: return null
+        val dx = g.endX - g.startX
+        val dy = g.endY - g.startY
+        val vertical = kotlin.math.abs(dy) >= kotlin.math.abs(dx)
+        val towardStart = (if (vertical) dy else dx) < 0
+        return describeNoChange(g.op, direction(vertical, towardStart), direction(vertical, !towardStart))
+    }
+
+    private fun describeNoChange(op: String, fingerDirection: String, oppositeDirection: String): String =
+        "[GESTURE_EFFECT] $op moved the finger $fingerDirection, but content under it did not move: " +
             "it is already at its end in that direction or did not respond. Moving the finger " +
-            "${still.fingerDirection} here again changes nothing; other content can only come from moving it " +
-            "${still.oppositeDirection}, or from another control."
+            "$fingerDirection here again changes nothing; other content can only come from moving it " +
+            "$oppositeDirection, or from another control."
 
     /**
      * Whether [arguments] repeats [still] in the same direction over most of the same stretch of
