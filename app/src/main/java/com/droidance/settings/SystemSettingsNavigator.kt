@@ -20,6 +20,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.droidance.R
 import com.droidance.core.device.air.AirModeNotificationController
+import com.droidance.core.device.air.DEBUG_SETTINGS_MASKED_SDK
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import javax.inject.Inject
@@ -85,7 +86,8 @@ class SystemSettingsNavigator @Inject constructor(
     }
 
     fun openWirelessDebuggingSettings(adjacent: Boolean = false) {
-        if (Settings.Global.getInt(context.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 1) == 0) {
+        if (Build.VERSION.SDK_INT < DEBUG_SETTINGS_MASKED_SDK &&
+            Settings.Global.getInt(context.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 1) == 0) {
             if (startActivitySafely(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))) {
                 val localized = ContextCompat.getContextForLanguage(context)
                 Toast.makeText(localized, R.string.air_pairing_enable_developer_first, Toast.LENGTH_LONG).show()

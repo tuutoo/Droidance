@@ -73,6 +73,7 @@ internal object ResidentSidecarProcessCommands {
         protocolVersion: Int,
         storageDirectory: String,
         stopWhenDeveloperOptionsDisabled: Boolean = true,
+        switchToShellSelinuxContext: Boolean = false,
         escape: (String) -> String
     ): String {
         val supervisor = "while :; do " +
@@ -85,6 +86,7 @@ internal object ResidentSidecarProcessCommands {
             (if (stopWhenDeveloperOptionsDisabled) "[ \"\$(settings get global development_settings_enabled 2>/dev/null)\" != 0 ] || break; " else "") +
             "done"
         val logPath = logPath(requireStorageDirectory(storageDirectory, packageName))
+        val launcher = if (switchToShellSelinuxContext) shellContextLauncher() else supervisor
         return buildString {
             // 不能在同一条 sh -c 里按 mainClass 清进程，否则会匹配当前命令文本并杀掉启动过程。
             append("export CLASSPATH=${escape(apkPath)}; ")
@@ -93,6 +95,7 @@ internal object ResidentSidecarProcessCommands {
             append("export DROIDANCE_SIDECAR_PROTOCOL=${escape("droidance-sidecar-protocol=$protocolVersion")}; ")
             append("export DROIDANCE_SIDECAR_SOURCE=${escape("droidance-sidecar-source=$apkPath")}; ")
             append("export DROIDANCE_SIDECAR_STORAGE=${escape(storageDirectory)}; ")
+            if (switchToShellSelinuxContext) append("export DROIDANCE_SIDECAR_SUPERVISOR=${escape(supervisor)}; ")
             append("mkdir -p ${escape(storageDirectory + "/sidecar")}; ")
             // setsid 让 sidecar 脱离 AIR/AirAdbClient 的一次性 shell 会话，避免 shell 连接关闭时
             // SIGHUP 杀掉后台 sidecar 进程（真机 binder timeout 的疑似主因；模拟器手动 adb shell 不复现）。
@@ -100,10 +103,31 @@ internal object ResidentSidecarProcessCommands {
             // 确保 AirAdbClient 连接关闭后 sidecar 仍存活到完成 binder 广播。
             // Append so the exit that a restart follows stays readable; a launch rotates a large log.
             append("[ \"\$(wc -c <$logPath 2>/dev/null || echo 0)\" -gt $LOG_ROTATE_BYTES ] && mv -f $logPath $logPath.1; ")
-            append("(setsid sh -c ${escape(supervisor)} ")
+            append("(setsid sh -c ${escape(launcher)} ")
             append("</dev/null >>$logPath 2>&1 &)")
         }
     }
+
+    /**
+     * A root manager starts the shell in its own SELinux domain. Re-exec the supervisor in the ADB
+     * shell domain so the sidecar behaves as it does over ADB. The transition is tried in a child
+     * first; when the policy refuses it, the supervisor keeps the current domain and logs that.
+     */
+    internal fun shellContextLauncher(): String {
+        val readContext = "cat /proc/self/attr/current 2>/dev/null | tr -d '\\000'"
+        // A builtin echo writes this shell's own attribute; nothing may exec between it and exec sh.
+        val enter = "echo $SHELL_SELINUX_CONTEXT >/proc/self/attr/exec"
+        val kept = "echo \"\$(date +%s) selinux: kept \${ctx:-unknown}, $SHELL_SELINUX_CONTEXT unavailable\""
+        return "ctx=\$($readContext); " +
+            "if [ \"\$ctx\" != $SHELL_SELINUX_CONTEXT ]; then " +
+            "if [ \"\$( ($enter && exec sh -c ${singleQuote(readContext)}) 2>/dev/null)\" = $SHELL_SELINUX_CONTEXT ]; then " +
+            "echo \"\$(date +%s) selinux: switching from \$ctx to $SHELL_SELINUX_CONTEXT\"; " +
+            "$enter 2>/dev/null || $kept; " +
+            "else $kept; fi; fi; " +
+            "exec sh -c \"\$DROIDANCE_SIDECAR_SUPERVISOR\""
+    }
+
+    private fun singleQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     /** Signals the whole process group, otherwise the supervisor would restart the sidecar. */
     fun stopCommand(pids: Collection<Int>, force: Boolean, packageName: String): String? {
@@ -134,4 +158,5 @@ internal object ResidentSidecarProcessCommands {
             "cat ${logPath(storageDirectory)}.1 2>/dev/null | tail -c 32768; tail -c 65536 ${logPath(storageDirectory)} 2>/dev/null"
     private const val LOG_ROTATE_BYTES = 262144
     private const val RESTART_DELAY_SECONDS = 5
+    private const val SHELL_SELINUX_CONTEXT = "u:r:shell:s0"
 }

@@ -131,7 +131,7 @@ class RootConnectionManager @Inject constructor(@ApplicationContext context: Con
                 "[ROOT_TIMEOUT]"
             } else {
                 val text = output.get(2, TimeUnit.SECONDS)
-                if (process.exitValue() == 0) text else "[ROOT_ERROR] ${text.take(300)}"
+                if (process.exitValue() == 0) text else "[ROOT_ERROR] ${text.takeLast(300)}"
             }
         } catch (interrupted: InterruptedException) {
             process.destroyForcibly()

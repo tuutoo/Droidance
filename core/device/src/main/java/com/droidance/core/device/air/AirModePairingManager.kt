@@ -42,6 +42,13 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
+
+/**
+ * From Android 17 an app may read 0 for development_settings_enabled and adb_wifi_enabled while
+ * they are on, so a 0 there is unknown rather than off.
+ */
+const val DEBUG_SETTINGS_MASKED_SDK = 37
+
 @Singleton
 class AirModePairingManager @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -584,9 +591,10 @@ class AirModePairingManager @Inject constructor(
 
     private fun isWifiTransportAvailable(): Boolean = wifiTransportAvailable == true
 
+    /** Android 17 can report 0 to apps whatever the switch is, so 0 there means unknown. */
     fun isWirelessDebuggingEnabled(): Boolean? = runCatching {
         Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled") == 1
-    }.getOrNull()
+    }.getOrNull()?.takeIf { it || android.os.Build.VERSION.SDK_INT < DEBUG_SETTINGS_MASKED_SDK }
 
     /**
      * 首次 ADB 连通后已经授予 WRITE_SECURE_SETTINGS；以后 App/保活服务可以在本机恢复无线调试。

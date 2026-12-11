@@ -104,7 +104,9 @@ class TaskExecutionService : Service() {
             try {
                 appContext.startService(intent)
             } catch (e: Exception) {
+                // Background start limits refuse startService; stopService is still allowed.
                 Log.w("TaskExecutionService", "停止任务执行前台服务失败: ${e.message}")
+                runCatching { appContext.stopService(intent) }
             }
         }
 

@@ -1881,7 +1881,7 @@ class VirtualSpaceSidecarBridge @Inject constructor(
             "shell,v2"
         )
         if (shellRunner.isFailure(launch)) {
-            return invalid("device shell app_process start failed: ${launch.take(160)}")
+            return invalid("device shell app_process start failed: ${failureSummary(launch)}")
         }
         repeat(ADB_BIND_RETRIES) {
             Thread.sleep(BIND_POLL_MS)
@@ -1935,6 +1935,7 @@ class VirtualSpaceSidecarBridge @Inject constructor(
             protocolVersion = SIDECAR_PROTOCOL_VERSION,
             storageDirectory = sidecarStorageDirectory(),
             stopWhenDeveloperOptionsDisabled = !rootConnection.useRoot,
+            switchToShellSelinuxContext = rootConnection.useRoot,
             escape = adbShell::escapeForShell
         )
     }
@@ -1955,6 +1956,11 @@ class VirtualSpaceSidecarBridge @Inject constructor(
             }
             out.trim().ifBlank { "empty/missing" }.take(1200)
         }.getOrElse { "read failed: ${it.message}" }
+
+    /** Keeps the transport tag and the last output, where the shell reports why it failed. */
+    private fun failureSummary(output: String): String =
+        if (output.length <= FAILURE_SUMMARY_CHARS) output
+        else output.substringBefore(' ').take(FAILURE_TAG_CHARS) + " … " + output.takeLast(FAILURE_SUMMARY_CHARS)
 
     private fun invalid(detail: String, channelUnavailable: Boolean = false): CommandResult =
         CommandResult(ok = false, detail = detail, channelUnavailable = channelUnavailable)
@@ -1981,6 +1987,8 @@ class VirtualSpaceSidecarBridge @Inject constructor(
         private const val DEFAULT_LAUNCH_FLAGS = 0x10000000
         private val PACKAGE_NAME = Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")
         private const val ADB_START_TIMEOUT_MS = 2_000L
+        private const val FAILURE_SUMMARY_CHARS = 200
+        private const val FAILURE_TAG_CHARS = 40
         private const val ADB_BIND_RETRIES = 50
         private const val RESIDENT_REBIND_RETRIES = 30
         private const val BIND_POLL_MS = 200L

@@ -8,6 +8,12 @@ Record a notable change in `Unreleased` within the same pull request that implem
 
 ## [Unreleased]
 
+### Fixed
+
+- Run Root-started device control in the same system security context as ADB, and keep the full reason when a start fails.
+- Avoid crashes when a phone has disabled its system permission prompt, and keep wireless pairing notifications working on Android 11.
+- Stop sending Android 17 users to About phone when developer options are already on, and see the full app list on HyperOS and ColorOS.
+
 ## [0.5.0] - 2026-12-08
 
 - Improve task recovery after runtime interruptions and restore Root connections.

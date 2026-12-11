@@ -203,7 +203,9 @@ class AirModeNotificationController @Inject constructor(
         }
         val pendingIntent = PendingIntent.getBroadcast(
             context, 0, submitIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            // RemoteInput needs a mutable intent; the flag exists, and is required, from Android 12.
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
         )
         return NotificationCompat.Action.Builder(
             0, localizedContext.getString(R.string.settings_air_notification_action), pendingIntent
