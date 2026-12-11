@@ -67,6 +67,8 @@
     <!-- 查询所有已安装应用（Android 11+ 包可见性限制，automation app 必需） -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <!-- HyperOS and ColorOS also gate the installed-app list behind their own permission. -->
+    <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
 
     <queries>
         <intent>

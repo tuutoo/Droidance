@@ -346,8 +346,10 @@ private fun PermissionChecklist(
             granted = allRuntimeGranted,
             actionLabel = stringResource(if (permissionsRequested) R.string.chat_permission_grant_settings_action else R.string.onboarding_grant_all),
             onAction = {
-                if (permissionsRequested) context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
-                else runtimeLauncher.launch(runtimePerms.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }.toTypedArray())
+                // A frozen system component must not crash setup; the row then offers app settings.
+                if (permissionsRequested) runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
+                else runCatching { runtimeLauncher.launch(runtimePerms.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }.toTypedArray()) }
+                    .onFailure { permissionsRequested = true; refreshKey++ }
             }
         )
     }

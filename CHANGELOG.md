@@ -8,6 +8,13 @@ Record a notable change in `Unreleased` within the same pull request that implem
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-11
+
+- Improve Root startup compatibility and preserve key error details when startup fails.
+- Fix pairing code entry from notifications on Android 11 and improve navigation to wireless debugging settings on Android 17.
+- Prevent crashes when system permission prompts are unavailable and improve installed app discovery on HyperOS and ColorOS.
+- Improve task service shutdown under Android background restrictions.
+
 ## [0.5.0] - 2026-12-08
 
 - Improve task recovery after runtime interruptions and restore Root connections.

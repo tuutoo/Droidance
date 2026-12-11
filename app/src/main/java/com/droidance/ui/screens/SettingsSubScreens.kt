@@ -60,7 +60,11 @@ fun SettingsPermissionsScreen(
         onBack = onBack,
         actions = PermissionActions(
             onOpenNotificationListener = viewModel::openNotificationListenerSettings,
-            onRequestRuntimePermissions = runtimePermissionLauncher::launch,
+            onRequestRuntimePermissions = { permissions ->
+                // Without the system permission controller the request is answered as refused.
+                runCatching { runtimePermissionLauncher.launch(permissions) }
+                    .onFailure { viewModel.refreshServiceStatus() }
+            },
             onRequestExactAlarmPermission = viewModel::requestExactAlarmPermission,
             onRequestBatteryOptimizationExemption = viewModel::requestBatteryOptimizationExemption
         )

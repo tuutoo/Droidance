@@ -99,7 +99,9 @@ fun AirPairingScreen(
             AirPairingNotificationAvailability.PERMISSION_REQUIRED &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            // A frozen or removed permission controller cannot show the prompt: treat it as a refusal.
+            runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                .onFailure { viewModel.onAirPairingNotificationPermissionResult(false) }
         } else if (availability != AirPairingNotificationAvailability.AVAILABLE) {
             viewModel.openAirPairingNotificationSettings()
         }
